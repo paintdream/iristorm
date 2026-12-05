@@ -463,6 +463,8 @@ while (some_variable.load(std::memory_order_acquire) != expected_value) {
 }
 ```
 
+The borrowed tasks are pool tasks and tasks of *other* warps. If the waiting code itself runs inside a task on warp A, nothing posted to A can run until that task returns, so the variable must be set by the pool, another warp, or an external thread; see "Main-Thread-Only Worker" below.
+
 ### Warp Priority and Task Priority
 
 Iristorm supports a priority system that controls the scheduling order of tasks in the thread pool. There are two levels of priority: **warp priority** and **task priority**. Together they allow fine-grained control over which tasks get executed first when multiple tasks are competing for worker threads.
@@ -549,9 +551,38 @@ worker.set_priority_task_handler([](iris_async_worker_t<>::task_base_t* task, si
 
 This is useful for implementing custom scheduling policies, such as deferred execution or task filtering.
 
+### Main-Thread-Only Worker (no internal threads)
+
+`iris_async_worker_t` can run with **zero** internal threads, in which case the calling thread acts as the only worker. The task slots are laid out per thread slot, so one slot must exist before `start()`; `start()` appends a non-joinable placeholder when none does, and `append(std::thread())` is the explicit way to do the same (and to obtain the slot index). The polling thread must register itself with `make_current()`.
+
+```C++
+iris_async_worker_t<> worker;                // no internal threads
+size_t slot = worker.append(std::thread());  // placeholder slot (optional: start() adds one if missing)
+worker.start();                              // lays out the task slots
+worker.make_current(slot);                   // REQUIRED on the thread that will poll
+
+// construct warps AFTER append()/start(): grid warps size their per-slot storage from get_thread_count()
+iris_warp_t<iris_async_worker_t<>> warp(worker);
+
+while (running) {
+	pump_os_events();                         // the only place that may block, and only on external events
+	while (worker.poll_one()) {}              // or: while (iris_warp_t::poll({ warp })) {}
+}
+
+worker.terminate();
+worker.join();                               // drains the worker: must run BEFORE any warp is destroyed
+```
+
+Everything the library offers works in this mode (warps, parallel routines, `iris_switch`, `iris_awaitable[_parallel]`, barriers, events, pipes, quotas, the DAG dispatcher). The rules that keep it deadlock-free:
+
+1. **The pump is the only scheduler.** Nothing runs unless the thread calls `poll_one()` / `iris_warp_t::poll()`. A task, coroutine or Lua callback that *blocks* waiting for iris-internal work (another queued task, a coroutine resumption, a barrier) waits forever, because the only thread that could run that work is the one blocking. `delay()`, `thread_loop()` and the timed `poll_one(priority, duration)` are for waiting on **external** events only. In multi-threaded mode such a wait "usually works" by accident; here it never does.
+2. **Nested polling reaches everything except the current warp.** Calling `poll_one()` from inside a task on warp A (the "borrow tasks while waiting" idiom above) drives the pool and other warps, but never A's own chain; work posted to A runs after the task returns.
+3. **Call `iris_warp_t::poll()` from the top level** (or from the warp that is on top of the stack). Do not try to drain a warp that is held further down the calling thread's own warp stack, and call `join()` from outside tasks (after the pump loop exits).
+4. **`make_current()` is required on the polling thread.** Without it, the thread is treated as an external poster, grid (`strand == false`) warps cannot accept direct slot pushes, and `iris_switch(..., parallel_target = true)` degrades to a serial post.
+
 ### Exiting
 
-Use iris_warp_t::poll to poll all tasks from all warps (including their async_worker's tasks) while exiting.
+Terminate and join the worker first: `join()` drains the task slots, which may still hold redundant flush requests that reference the warps, so it must run **before** any warp is destroyed. Then poll the warps so the remaining tasks (which now execute inline, the worker being terminated) are run.
 
 ```C++
 async_worker.terminate();
@@ -560,6 +591,8 @@ while (iris_warp_t::poll({ warp1, warp2, ... })) {
 	std::this_thread::sleep_for(std::chrono::milliseconds(20));
 }
 ```
+
+The same order applies with `iris_warp_t::poll<false>()`: it never touches the worker, so call `async_worker.poll()` before destroying warps.
 
 ## Lua Binding
 

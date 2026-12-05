@@ -25,6 +25,8 @@ template <bool strand>
 static void graph_dispatch();
 template <bool strand>
 static void accumulate();
+template <bool strand>
+static void main_thread_worker();
 
 template <bool strand>
 static void run_tests() {
@@ -38,6 +40,7 @@ static void run_tests() {
 	acquire_release<strand>();
 	graph_dispatch<strand>();
 	accumulate<strand>();
+	main_thread_worker<strand>();
 }
 
 int main(void) {
@@ -698,5 +701,83 @@ static void accumulate() {
 		printf("accumulate pass %d: %d\n", (int)k, (int)result);
 		IRIS_ASSERT(test == 0 || test == result);
 		test = result;
+	}
+}
+
+// The calling thread as the only worker (no internal threads):
+//   * start() with no thread slot at all -> lays out one placeholder slot,
+//   * append() without start() and then poll_one() -> harmless no-op,
+//   * suspend/resume + parallel posts driven solely by poll_one().
+template <bool strand>
+void main_thread_worker() {
+	{ // zero threads, nothing appended: start() lays out one placeholder slot
+		iris_async_worker_t<> worker;
+		worker.start();
+		IRIS_ASSERT(worker.get_thread_count() == 1);
+		worker.make_current(0);
+
+		size_t ran = 0;
+		worker.queue([&]() { ran++; });
+		size_t polls = 0;
+		while (ran == 0 && polls < 8) {
+			worker.poll_one();
+			polls++;
+		}
+
+		IRIS_ASSERT(ran == 1);
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
+
+	{ // appended but never started: poll_one() is a harmless no-op, queue() runs inline
+		iris_async_worker_t<> worker;
+		size_t slot = worker.append(std::thread());
+		(void)slot;
+		IRIS_ASSERT(worker.poll_one() == false);
+		size_t ran = 0;
+		worker.queue([&]() { ran++; }); // not started -> executes immediately
+		IRIS_ASSERT(ran == 1);
+	}
+
+	{ // main-thread worker with make_current(slot): suspend/resume + parallel posts
+		iris_async_worker_t<> worker;
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+		{
+			warp_t warp(worker);
+			warp.suspend();
+
+			size_t ran = 0;
+			warp.queue_routine_post([&]() { ran++; });
+			size_t busy = 0;
+			for (size_t i = 0; i < 16; i++) {
+				if (worker.poll_one()) {
+					busy++;
+				}
+			}
+
+			IRIS_ASSERT(ran == 0); // still suspended
+			IRIS_ASSERT(busy <= 1); // one execute_t, then idle
+			warp.resume();
+
+			size_t parallel_ran = 0;
+			warp.queue_routine_parallel_post([&]() { parallel_ran++; });
+
+			size_t polls = 0;
+			while ((ran == 0 || parallel_ran == 0) && polls < 16) {
+				worker.poll_one();
+				polls++;
+			}
+
+			IRIS_ASSERT(ran == 1 && parallel_ran == 1);
+			worker.terminate();
+			worker.join();
+		}
+
+		worker.make_current(~size_t(0));
 	}
 }

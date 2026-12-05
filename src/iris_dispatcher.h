@@ -280,6 +280,7 @@ namespace iris {
 
 		template <bool s>
 		typename std::enable_if<!s>::type init_storage(size_t thread_count) noexcept(noexcept(std::declval<iris_warp_t>().storage.queue_buffers.resize(thread_count))) {
+			thread_count = std::max(thread_count, size_t(1));
 			storage.queue_buffers.resize(thread_count);
 			storage.queue_versions.resize(thread_count);
 		}
@@ -775,6 +776,12 @@ namespace iris {
 						if (preempted && !yield()) {
 							// already yielded? try to repost me to process remaining tasks.
 							flush();
+						} else if (!preempted) {
+							// entered while already current (e.g. a warp held by a long-lived
+							// preempt_guard_t): release 'executing' so subsequent pushes flush.
+							if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
+								flush();
+							}
 						}
 					} else {
 						queueing.store(queue_state_t::pending, std::memory_order_relaxed);
@@ -1219,6 +1226,10 @@ namespace iris {
 		void start() {
 			IRIS_ASSERT(task_heads.empty()); // must not started
 
+			if (threads.empty()) {
+				threads.emplace_back();
+			}
+
 			std::vector<std::atomic<task_base_t*>> heads(threads.size() * task_head_duplicate_count);
 			for (size_t i = 0; i < heads.size(); i++) {
 				heads[i].store(nullptr, std::memory_order_relaxed);
@@ -1292,6 +1303,7 @@ namespace iris {
 		template <typename... args_t>
 		size_t append(args_t&&... args) {
 			IRIS_ASSERT(is_terminated());
+			IRIS_ASSERT(task_heads.empty()); // must not started
 			size_t id = threads.size();
 			threads.emplace_back(std::forward<args_t>(args)...);
 			return id;
@@ -1686,8 +1698,8 @@ namespace iris {
 
 		// try fetching a task with given priority
 		std::pair<size_t, size_t> fetch(size_t priority_size) const noexcept {
-			size_t thread_count = threads.size();
-			if (thread_count != 0) {
+			if (!task_heads.empty()) {
+				size_t thread_count = threads.size();
 				size_t current_thread_index = get_current_thread_index();
 				current_thread_index = current_thread_index == ~size_t(0) ? 0 : current_thread_index;
 

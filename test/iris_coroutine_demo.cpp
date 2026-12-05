@@ -40,6 +40,8 @@ static void test_inline_completion_chains();
 static void test_coroutine_completion_lifetime();
 static void test_coroutine_warp_context();
 static void test_coroutine_completion_race();
+static void test_held_warp_poll_one_pump();
+static void test_stale_flush_drain_order();
 
 static coroutine_t cascade(warp_t* warp) {
 	warp_t* w = co_await iris_switch(warp);
@@ -624,6 +626,119 @@ static void test_coroutine_warp_context() {
 	worker.make_current(~size_t(0));
 	if (errors != 0) {
 		throw std::runtime_error("warp-pair/queued-return scheduling contract violated");
+	}
+}
+
+// ---- main-thread-only worker (no internal threads), see README "Main-Thread-Only Worker" ----
+
+struct main_thread_worker_t {
+	worker_t worker;
+	size_t slot;
+	bool finished;
+	main_thread_worker_t() : worker(), slot(worker.append(std::thread())), finished(false) {
+		worker.start();
+		worker.make_current(slot);
+	}
+	// drains the worker: must be called before any warp hosted by it is destroyed
+	void finish() {
+		if (!finished) {
+			finished = true;
+			worker.terminate();
+			worker.join();
+			worker.make_current(~size_t(0));
+		}
+	}
+	~main_thread_worker_t() {
+		finish();
+	}
+};
+
+// drive with poll_one() only (the main-thread pump) until pred() holds.
+// returns the number of polls, or ~0 if the queue drained before pred() held.
+template <typename pred_t>
+static size_t drive_poll_one(worker_t& worker, pred_t&& pred, size_t cap = 32) {
+	size_t idle = 0;
+	size_t polls = 0;
+	while (!pred()) {
+		polls++;
+		if (!worker.poll_one() && ++idle > cap) {
+			return ~size_t(0);
+		}
+	}
+	return polls;
+}
+
+static coroutine_t co_pool_resume(size_t& resumed) {
+	co_await iris_awaitable(static_cast<warp_t*>(nullptr), []() {}); // pool -> resume_one() posts back to the caller warp
+	resumed++;
+}
+
+// The tutorials hold a main warp with a preempt_guard_t for its whole lifetime and pump it
+// from the main thread. Every queue_routine_post (and every coroutine resumption, which is
+// posted the same way through resume_one) must be reachable from worker.poll_one() alone:
+// the 'executing' mark left behind by the inline execute used to suppress the next flush,
+// so every second post stalled until a warp::poll().
+static void test_held_warp_poll_one_pump() {
+	main_thread_worker_t w;
+	{
+		warp_t main_warp(w.worker);
+		warp_t::preempt_guard_t guard(main_warp, 0);
+		if (!guard) {
+			throw std::runtime_error("main warp not acquired");
+		}
+
+		for (size_t i = 0; i < 6; i++) {
+			size_t ran = 0;
+			main_warp.queue_routine_post([&ran]() { ran++; });
+			if (drive_poll_one(w.worker, [&]() { return ran == 1; }) == ~size_t(0)) {
+				throw std::runtime_error("queue_routine_post on a held warp stalled: not pumped by poll_one()");
+			}
+		}
+
+		size_t resumed = 0;
+		main_warp.queue_routine([&]() { co_pool_resume(resumed).run(); });
+		if (drive_poll_one(w.worker, [&]() { return resumed == 1; }) == ~size_t(0)) {
+			throw std::runtime_error("coroutine resumption on a held warp stalled: not pumped by poll_one()");
+		}
+	}
+	w.finish();
+}
+
+// Teardown order: a poll_one()-driven loop returns as soon as its own predicate holds and
+// may leave redundant execute_t flush requests in the worker. They are no-ops while the
+// warps live, but join() executes whatever is left, so terminate()+join() must precede the
+// destruction of the warps they reference.
+static void test_stale_flush_drain_order() {
+	main_thread_worker_t w;
+	{
+		static constexpr size_t n = 16;
+		std::vector<warp_t> warps;
+		for (size_t i = 0; i < n; i++) {
+			warps.emplace_back(w.worker);
+		}
+
+		std::atomic<size_t> direct{ 0 }, parallel{ 0 };
+		for (size_t i = 0; i < n; i++) {
+			warps[i].queue_routine_post([&, i]() {
+				direct++;
+				warps[(i + 1) % n].queue_routine_parallel_post([&]() { parallel++; });
+			});
+		}
+
+		if (drive_poll_one(w.worker, [&]() { return direct == n && parallel == n; }, 64) == ~size_t(0)) {
+			throw std::runtime_error("parallel posts stalled");
+		}
+
+		// the application predicate holds; the worker may still hold redundant flush requests
+		size_t stale = w.worker.get_task_count();
+		w.finish(); // drains BEFORE the warps are destroyed
+		if (w.worker.get_task_count() != 0) {
+			throw std::runtime_error("worker not drained");
+		}
+		if (warp_t::get_current() != nullptr) {
+			throw std::runtime_error("warp context leaked");
+		}
+		printf("  [stale flush] %zu redundant execute_t request(s) drained by join()\n", stale);
 	}
 }
 
@@ -1324,6 +1439,8 @@ int main() {
 	if (!run_with_timeout("inline completion chains", short_timeout, test_inline_completion_chains)) failures++;
 	if (!run_with_timeout("coroutine result lifetime", short_timeout, test_coroutine_completion_lifetime)) failures++;
 	if (!run_with_timeout("coroutine warp context", short_timeout, test_coroutine_warp_context)) failures++;
+	if (!run_with_timeout("held warp poll_one pump", short_timeout, test_held_warp_poll_one_pump)) failures++;
+	if (!run_with_timeout("stale flush drain order", short_timeout, test_stale_flush_drain_order)) failures++;
 	if (!run_with_timeout("completion/suspension race", stress_timeout, test_coroutine_completion_race)) failures++;
 	if (!run_with_timeout("barrier race", stress_timeout, test_barrier_race)) failures++;
 	if (!run_with_timeout("barrier frame lifetime", stress_timeout, test_barrier_frame_lifetime)) failures++;
