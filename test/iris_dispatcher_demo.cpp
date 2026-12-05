@@ -780,4 +780,36 @@ void main_thread_worker() {
 
 		worker.make_current(~size_t(0));
 	}
+
+	{ // cross-worker posting: threads of a 4-thread worker posting into a 1-thread worker's warp
+		iris_async_worker_t<> worker_a(4);
+		iris_async_worker_t<> worker_b(1);
+		worker_a.start();
+		worker_b.start();
+
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+		{
+			warp_t warp_b(worker_b);
+			static constexpr size_t total = 256;
+			std::atomic<size_t> count(0);
+
+			for (size_t i = 0; i < total; i++) {
+				worker_a.queue([&warp_b, &count]() {
+					warp_b.queue_routine_post([&count]() {
+						count.fetch_add(1, std::memory_order_relaxed);
+					});
+				});
+			}
+
+			while (count.load(std::memory_order_acquire) != total) {
+				std::this_thread::yield();
+			}
+
+			worker_a.terminate();
+			worker_a.join();
+			worker_b.terminate();
+			worker_b.join();
+			while (warp_b.poll()) {}
+		}
+	}
 }
