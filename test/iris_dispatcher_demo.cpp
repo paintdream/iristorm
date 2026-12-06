@@ -812,4 +812,73 @@ void main_thread_worker() {
 			while (warp_b.poll()) {}
 		}
 	}
+
+	{ // FIFO order inside ring slot + unbounded overflow fallback when all duplicate rings fill
+		iris_async_worker_t<> worker;
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		static constexpr size_t fifo_count = 32;
+		std::vector<size_t> order;
+		order.reserve(fifo_count);
+		for (size_t i = 0; i < fifo_count; i++) {
+			worker.queue([&order, i]() { order.push_back(i); });
+		}
+		while (worker.poll_one()) {}
+		IRIS_ASSERT(order.size() == fifo_count);
+		for (size_t i = 0; i < fifo_count; i++) {
+			IRIS_ASSERT(order[i] == i);
+		}
+
+		// Exceed task_ring_capacity * task_head_duplicate_count (64 * 4 = 256) to exercise overflow
+		static constexpr size_t burst_count = 1024;
+		size_t executed = 0;
+		size_t checksum = 0;
+		for (size_t i = 0; i < burst_count; i++) {
+			worker.queue([&executed, &checksum, i]() {
+				executed++;
+				checksum += i;
+			});
+		}
+		while (worker.poll_one()) {}
+		IRIS_ASSERT(executed == burst_count);
+		IRIS_ASSERT(checksum == (burst_count * (burst_count - 1)) / 2);
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
+
+	{ // MPMC burst stress exercising both Vyukov ring and overflow paths concurrently
+		static constexpr size_t worker_threads = 4;
+		static constexpr size_t producer_threads = 4;
+		static constexpr size_t per_producer = 2000;
+		iris_async_worker_t<> worker(worker_threads);
+		worker.start();
+
+		std::atomic<size_t> done(0);
+		std::vector<std::thread> producers;
+		producers.reserve(producer_threads);
+		for (size_t p = 0; p < producer_threads; p++) {
+			producers.emplace_back([&worker, &done]() {
+				for (size_t i = 0; i < per_producer; i++) {
+					worker.queue([&done]() {
+						done.fetch_add(1, std::memory_order_relaxed);
+					});
+				}
+			});
+		}
+
+		for (auto& t : producers) {
+			t.join();
+		}
+
+		while (done.load(std::memory_order_acquire) != producer_threads * per_producer) {
+			std::this_thread::yield();
+		}
+
+		worker.terminate();
+		worker.join();
+	}
 }
