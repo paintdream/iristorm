@@ -3491,6 +3491,12 @@ namespace iris {
 				} else {
 					count++;
 				}
+				// Leave any active C++ coroutine fiber lane before resuming Lua:
+				// the completing coroutine's return_value() invokes this callback
+				// while its fiber lane is still active, so without switching back
+				// to the host thread lane (nullptr) the resumed Lua script and any
+				// subsequent awaits would inherit the dying C++ coroutine's fiber.
+				IRIS_PROFILE_COROUTINE_RESUME(L, static_cast<const char*>(nullptr));
 #if LUA_VERSION_NUM <= 501
 				int ret = IRIS_LUA_RESUME(L, count);
 #elif LUA_VERSION_NUM <= 503

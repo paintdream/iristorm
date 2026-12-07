@@ -115,10 +115,15 @@ SOFTWARE.
 // no profiler dependency.
 //
 //   IRIS_PROFILE_COROUTINE_CURRENT()                  -> current fiber name
+//   IRIS_PROFILE_COROUTINE_SELF(fiber)                -> enter fiber for current resume
 //   IRIS_PROFILE_COROUTINE_RESUME(coro, fiber)        -> before coro.resume()
 //   IRIS_PROFILE_COROUTINE_DESTROY(coro, fiber)       -> before coro.destroy()
 #ifndef IRIS_PROFILE_COROUTINE_CURRENT
 #define IRIS_PROFILE_COROUTINE_CURRENT() (static_cast<const char*>(nullptr))
+#endif
+
+#ifndef IRIS_PROFILE_COROUTINE_SELF
+#define IRIS_PROFILE_COROUTINE_SELF(fiber) do { (void)(fiber); } while (0)
 #endif
 
 #ifndef IRIS_PROFILE_COROUTINE_RESUME

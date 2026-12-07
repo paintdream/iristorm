@@ -198,6 +198,33 @@ namespace iris {
 			return component<component_t>().get(iris_binary_find(entity_components.begin(), entity_components.end(), entity)->second);
 		}
 
+		// Monotonic sorted-range lookup: acquires ONE read fence for the entire
+		// sorted [begin, end) entity range and advances a single cursor across
+		// entity_components (O(1) sequential probe for dense IDs, galloping
+		// lower_bound on gaps). Invokes op(index, component&) for each present,
+		// non-tombstoned entity.
+		template <typename component_t, typename iterator_t, typename operation_t>
+		void resolve_sorted(iterator_t begin, iterator_t end, operation_t&& op) noexcept {
+			auto guard = read_fence();
+			auto ip = entity_components.begin();
+			const auto ecEnd = entity_components.end();
+			auto& pool = component<component_t>();
+			for (iterator_t p = begin; p != end; ++p) {
+				IRIS_ASSERT(p == begin || !(*p < *(p - 1)));
+				const entity_t e = *p;
+				while (ip != ecEnd && ip->first < e) {
+					if (ecEnd - ip > 8 && (ip + 8)->first < e) {
+						ip = std::lower_bound(ip, ecEnd, iris_key_value_t<entity_t, index_t>(e));
+						break;
+					}
+					++ip;
+				}
+				if (ip != ecEnd && ip->first == e && ip->second != ~(index_t)0) {
+					op(static_cast<size_t>(p - begin), pool.get(ip->second));
+				}
+			}
+		}
+
 		template <typename... for_components_t, typename operation_t>
 		bool filter(entity_t entity, operation_t&& op) {
 			entity_t arr[1] = { entity };

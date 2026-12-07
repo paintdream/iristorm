@@ -297,6 +297,33 @@ namespace iris {
 		std::conditional_t<std::is_void_v<return_t>, void_t, std::optional<return_t>> await_result;
 		std::atomic<bool> await_handshake{ false };
 	};
+
+	// Self-identify the enclosing coroutine's fiber lane from inside its body:
+	//     co_await iris_fiber_identify("Class::Method");
+	// Sets the promise's coro_identifier (so future resumes re-enter the lane)
+	// and enters the lane immediately for the remainder of the current resume.
+	// Never suspends (await_suspend returns false).
+	struct iris_fiber_identify_t {
+		const char* name;
+
+		constexpr bool await_ready() const noexcept {
+			return false;
+		}
+
+		template <typename promise_t>
+		bool await_suspend(std::coroutine_handle<promise_t> handle) const noexcept {
+			handle.promise().coro_identifier = name;
+			IRIS_PROFILE_COROUTINE_SELF(name);
+			return false;
+		}
+
+		constexpr void await_resume() const noexcept {}
+	};
+
+	inline iris_fiber_identify_t iris_fiber_identify(const char* name) noexcept {
+		return iris_fiber_identify_t{ name };
+	}
+
 	// awaitable object, can be used by:
 	// co_await iris_awaitable_t(...);
 	template <typename warp_type_t, typename func_type_t>
@@ -708,6 +735,16 @@ namespace iris {
 
 		using info_t = std::conditional_t<std::is_same_v<warp_t, void>, info_base_t, info_base_warp_t>;
 
+		static info_t capture_info(std::coroutine_handle<> handle) noexcept {
+			info_t info;
+			info.handle = std::move(handle);
+			if constexpr (!std::is_same_v<warp_t, void>) {
+				info.warp = warp_t::get_current();
+			}
+			info.coro_identifier = IRIS_PROFILE_COROUTINE_CURRENT();
+			return info;
+		}
+
 		// dispatch coroutine based on warp status
 		void dispatch(info_t&& info) {
 			const char* fiber = info.coro_identifier;
@@ -755,13 +792,7 @@ namespace iris {
 		}
 
 		void await_suspend(std::coroutine_handle<> handle) {
-			info_t info;
-			info.handle = std::move(handle);
-
-			if constexpr (!std::is_same_v<warp_t, void>) {
-				info.warp = warp_t::get_current();
-			}
-			info.coro_identifier = IRIS_PROFILE_COROUTINE_CURRENT();
+			info_t info = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
 
 			// already signaled?
 			if (signaled.load(std::memory_order_acquire) == 0) {
@@ -825,13 +856,7 @@ namespace iris {
 		}
 
 		void await_suspend(std::coroutine_handle<> handle) {
-			info_t info;
-			info.handle = std::move(handle);
-
-			if constexpr (!std::is_same_v<warp_t, void>) {
-				info.warp = warp_t::get_current();
-			}
-			info.coro_identifier = IRIS_PROFILE_COROUTINE_CURRENT();
+			info_t info = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
 
 			// fast path
 			if (flush_prepared()) {
@@ -1004,12 +1029,7 @@ namespace iris {
 			IRIS_ASSERT(index < max_await_count.load(std::memory_order_acquire));
 
 			if (handle) {
-				auto& info = handles[index];
-				info.handle = std::move(handle);
-
-				if constexpr (!std::is_same_v<warp_t, void>) {
-					info.warp = warp_t::get_current();
-				}
+				handles[index] = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
 			}
 
 			// Step 2: publish the write to handles[index] before triggering
@@ -1286,13 +1306,7 @@ namespace iris {
 			}
 
 			void await_suspend(std::coroutine_handle<> handle) {
-				info_t info;
-				info.handle = std::move(handle);
-
-				if constexpr (!std::is_same_v<warp_t, void>) {
-					info.warp = warp_t::get_current();
-				}
-
+				info_t info = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
 				host.acquire_queued(std::move(info), amount);
 			}
 
