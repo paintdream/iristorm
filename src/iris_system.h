@@ -82,6 +82,23 @@ namespace iris {
 		static void do_operation_batch(iterators_t& iterators, operation_t& op, iris_sequence<i...>, size_t count) {
 			op(count, std::get<i>(iterators)...);
 		}
+
+		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
+		static auto invoke_pools_impl(int, size_t, pools_t& pools, index_t index, operation_t& op, iris_sequence<i...>)
+			-> decltype(op(std::get<i>(pools).get(index)...), void()) {
+			op(std::get<i>(pools).get(index)...);
+		}
+
+		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
+		static auto invoke_pools_impl(long, size_t pos, pools_t& pools, index_t index, operation_t& op, iris_sequence<i...>)
+			-> decltype(op(pos, std::get<i>(pools).get(index)...), void()) {
+			op(pos, std::get<i>(pools).get(index)...);
+		}
+
+		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
+		static void invoke_pools(size_t pos, pools_t& pools, index_t index, operation_t& op, iris_sequence<i...> seq) {
+			invoke_pools_impl(0, pos, pools, index, op, seq);
+		}
 	}
 
 	// components_t is not allowed to contain repeated types
@@ -198,55 +215,46 @@ namespace iris {
 			return component<component_t>().get(iris_binary_find(entity_components.begin(), entity_components.end(), entity)->second);
 		}
 
-		// Monotonic sorted-range lookup: acquires ONE read fence for the entire
+		template <typename... for_components_t, typename operation_t>
+		bool filter(entity_t entity, operation_t&& op) {
+			entity_t arr[1] = { entity };
+			return filter<for_components_t...>(&arr[0], &arr[0] + 1, std::forward<operation_t>(op)) == 1;
+		}
+
+		// Monotonic sorted-range filter: acquires ONE read fence for the entire
 		// sorted [begin, end) entity range and advances a single cursor across
 		// entity_components (O(1) sequential probe for dense IDs, galloping
-		// lower_bound on gaps). Invokes op(index, component&) for each present,
-		// non-tombstoned entity.
-		template <typename component_t, typename iterator_t, typename operation_t>
-		void resolve_sorted(iterator_t begin, iterator_t end, operation_t&& op) noexcept {
+		// lower_bound on gaps). Skips missing/tombstoned entities, invokes
+		// op(components&...) or op(size_t input_index, components&...) for each
+		// present entity, and returns matched count.
+		template <typename... for_components_t, typename iterator_t, typename operation_t>
+		size_t filter(iterator_t begin, iterator_t end, operation_t&& op) {
 			auto guard = read_fence();
+
 			auto ip = entity_components.begin();
-			const auto ecEnd = entity_components.end();
-			auto& pool = component<component_t>();
-			for (iterator_t p = begin; p != end; ++p) {
-				IRIS_ASSERT(p == begin || !(*p < *(p - 1)));
+			const auto ec_end = entity_components.end();
+			auto pools = std::tie(component<for_components_t>()...);
+			size_t matched = 0;
+			size_t pos = 0;
+			entity_t prev{};
+			for (iterator_t p = begin; p != end; ++p, ++pos) {
 				const entity_t e = *p;
-				while (ip != ecEnd && ip->first < e) {
-					if (ecEnd - ip > 8 && (ip + 8)->first < e) {
-						ip = std::lower_bound(ip, ecEnd, iris_key_value_t<entity_t, index_t>(e));
+				IRIS_ASSERT(p == begin || !(e < prev));
+				prev = e;
+				while (ip != ec_end && ip->first < e) {
+					if (ec_end - ip > 8 && (ip + 8)->first < e) {
+						ip = std::lower_bound(ip, ec_end, iris_key_value_t<entity_t, index_t>(e));
 						break;
 					}
 					++ip;
 				}
-				if (ip != ecEnd && ip->first == e && ip->second != ~(index_t)0) {
-					op(static_cast<size_t>(p - begin), pool.get(ip->second));
+				if (ip != ec_end && ip->first == e && ip->second != ~(index_t)0) {
+					invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
+					++matched;
 				}
 			}
-		}
 
-		template <typename... for_components_t, typename operation_t>
-		bool filter(entity_t entity, operation_t&& op) {
-			entity_t arr[1] = { entity };
-			return filter<for_components_t...>(&arr[0], &arr[0] + 1, std::forward<operation_t>(op)) == (&arr[0] + 1);
-		}
-
-		template <typename... for_components_t, typename iterator_t, typename operation_t>
-		iterator_t filter(iterator_t begin, iterator_t end, operation_t&& op) {
-			auto guard = read_fence();
-
-			auto ip = entity_components.begin();
-			while (begin < end) {
-				ip = iris_binary_find(ip, entity_components.end(), *begin);
-				if (ip == entity_components.end() || ip->second == ~(index_t)0) {
-					return begin;
-				}
-
-				op(component<for_components_t>().get(ip->second)...);
-				++begin;
-			}
-
-			return begin;
+			return matched;
 		}
 
 		template <typename component_t>

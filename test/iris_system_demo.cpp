@@ -254,9 +254,38 @@ int main(void) {
 	systems.detach(re_system);
 
 	matrix_system.remove(&arr[0], &arr[0] + 2);
-	matrix_system.filter<iris_component_matrix_t>(&arr[0], &arr[0] + 2, [](iris_component_matrix_t& matrix) {
+	size_t removed_hits = matrix_system.filter<iris_component_matrix_t>(&arr[0], &arr[0] + 2, [](iris_component_matrix_t& matrix) {
 		assert(false);
 	});
+	IRIS_ASSERT(removed_hits == 0);
+
+	// verify filter skips missing/tombstoned entities and supports multi-component
+	{
+		iris_system_t<entity_t, block_allocator_t, std::allocator, iris_component_matrix_t, uint8_t> filter_system(alloc, std::allocator<entity_t>());
+		for (entity_t e = 1; e <= 8; ++e) {
+			iris_component_matrix_t m{};
+			m.values[0][0] = static_cast<float>(e);
+			filter_system.insert(e, m, static_cast<uint8_t>(e * 10));
+		}
+		filter_system.remove(4);
+		filter_system.remove(6);
+
+		entity_t mixed[6] = { 0, 3, 4, 5, 6, 7 }; // 0 missing, 4 & 6 tombstoned
+		std::vector<entity_t> seen;
+		size_t mixed_hits = filter_system.filter<entity_t, iris_component_matrix_t, uint8_t>(mixed, mixed + 6, [&](entity_t e, iris_component_matrix_t& matrix, uint8_t& tag) {
+			seen.push_back(e);
+			IRIS_ASSERT(matrix.values[0][0] == static_cast<float>(e));
+			IRIS_ASSERT(tag == static_cast<uint8_t>(e * 10));
+		});
+		IRIS_ASSERT(mixed_hits == 3 && seen.size() == 3 && seen[0] == 3 && seen[1] == 5 && seen[2] == 7);
+
+		std::vector<size_t> seen_indices;
+		size_t indexed_hits = filter_system.filter<iris_component_matrix_t>(mixed, mixed + 6, [&](size_t idx, iris_component_matrix_t& matrix) {
+			seen_indices.push_back(idx);
+			IRIS_ASSERT(matrix.values[0][0] == static_cast<float>(mixed[idx]));
+		});
+		IRIS_ASSERT(indexed_hits == 3 && seen_indices.size() == 3 && seen_indices[0] == 1 && seen_indices[1] == 3 && seen_indices[2] == 5);
+	}
 
 	int union_set[10];
 	iris_union_set_init(union_set, (int)0u, (int)(sizeof(union_set) / sizeof(union_set[0])));
