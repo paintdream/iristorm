@@ -285,6 +285,49 @@ int main(void) {
 			IRIS_ASSERT(matrix.values[0][0] == static_cast<float>(mixed[idx]));
 		});
 		IRIS_ASSERT(indexed_hits == 3 && seen_indices.size() == 3 && seen_indices[0] == 1 && seen_indices[1] == 3 && seen_indices[2] == 5);
+
+		// verify iris_systems_t::filter and filter_joined across multiple systems
+		iris_system_t<entity_t, block_allocator_t, std::allocator, float> sys_a(alloc, std::allocator<entity_t>());
+		iris_system_t<entity_t, block_allocator_t, std::allocator, float> sys_b(alloc, std::allocator<entity_t>());
+		iris_system_t<entity_t, block_allocator_t, std::allocator, double> sys_c(alloc, std::allocator<entity_t>());
+		sys_a.insert(1, 10.0f);
+		sys_a.insert(5, 50.0f);
+		sys_b.insert(3, 30.0f);
+		sys_b.insert(7, 70.0f);
+		sys_c.insert(1, 100.0);
+		sys_c.insert(5, 500.0);
+		sys_c.insert(7, 700.0);
+
+		iris_systems_t<entity_t, block_allocator_t, std::allocator> multi(alloc, std::allocator<entity_t>());
+		multi.attach(sys_a);
+		multi.attach(sys_b);
+		multi.attach(sys_c);
+
+		entity_t query[5] = { 0, 1, 3, 5, 7 };
+		std::vector<std::pair<size_t, float>> multi_seen;
+		size_t multi_hits = multi.filter<float>(query, query + 5, [&](size_t idx, float& v) {
+			multi_seen.emplace_back(idx, v);
+		});
+		IRIS_ASSERT(multi_hits == 4 && multi_seen.size() == 4);
+		IRIS_ASSERT(multi_seen[0].first == 1 && multi_seen[0].second == 10.0f);
+		IRIS_ASSERT(multi_seen[1].first == 3 && multi_seen[1].second == 50.0f);
+		IRIS_ASSERT(multi_seen[2].first == 2 && multi_seen[2].second == 30.0f);
+		IRIS_ASSERT(multi_seen[3].first == 4 && multi_seen[3].second == 70.0f);
+
+		std::vector<std::pair<size_t, double>> joined_seen;
+		size_t joined_hits = multi.filter_joined<float, double>(query, query + 5, [&](size_t idx, float& f, double& d) {
+			IRIS_ASSERT(d == static_cast<double>(f) * 10.0);
+			joined_seen.emplace_back(idx, d);
+		});
+		IRIS_ASSERT(joined_hits == 2 && joined_seen.size() == 2);
+		IRIS_ASSERT(joined_seen[0].first == 1 && joined_seen[0].second == 100.0);
+		IRIS_ASSERT(joined_seen[1].first == 3 && joined_seen[1].second == 500.0);
+
+		// unregistered component type returns 0 safely
+		size_t missing_comp_hits = multi.filter_joined<float, uint8_t>(query, query + 5, [](float&, uint8_t&) {
+			IRIS_ASSERT(false);
+		});
+		IRIS_ASSERT(missing_comp_hits == 0);
 	}
 
 	int union_set[10];

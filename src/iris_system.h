@@ -83,21 +83,50 @@ namespace iris {
 			op(count, std::get<i>(iterators)...);
 		}
 
+		template <typename iterator_t, typename entity_t>
+		static iterator_t advance_entity_cursor(iterator_t ip, iterator_t ec_end, const entity_t& e) noexcept {
+			while (ip != ec_end && ip->first < e) {
+				if (ec_end - ip > 8 && (ip + 8)->first < e) {
+					ip = std::lower_bound(ip, ec_end, typename std::iterator_traits<iterator_t>::value_type(e));
+					break;
+				}
+				++ip;
+			}
+			return ip;
+		}
+
 		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
 		static auto invoke_pools_impl(int, size_t, pools_t& pools, index_t index, operation_t& op, iris_sequence<i...>)
-			-> decltype(op(std::get<i>(pools).get(index)...), void()) {
-			op(std::get<i>(pools).get(index)...);
+			-> decltype(op(std::get<i>(pools)->get(index)...), void()) {
+			op(std::get<i>(pools)->get(index)...);
 		}
 
 		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
 		static auto invoke_pools_impl(long, size_t pos, pools_t& pools, index_t index, operation_t& op, iris_sequence<i...>)
-			-> decltype(op(pos, std::get<i>(pools).get(index)...), void()) {
-			op(pos, std::get<i>(pools).get(index)...);
+			-> decltype(op(pos, std::get<i>(pools)->get(index)...), void()) {
+			op(pos, std::get<i>(pools)->get(index)...);
 		}
 
 		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
 		static void invoke_pools(size_t pos, pools_t& pools, index_t index, operation_t& op, iris_sequence<i...> seq) {
 			invoke_pools_impl(0, pos, pools, index, op, seq);
+		}
+
+		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
+		static auto invoke_pools_indexed_impl(int, size_t, pools_t& pools, const index_t* indices, operation_t& op, iris_sequence<i...>)
+			-> decltype(op(std::get<i>(pools)->get(indices[i])...), void()) {
+			op(std::get<i>(pools)->get(indices[i])...);
+		}
+
+		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
+		static auto invoke_pools_indexed_impl(long, size_t pos, pools_t& pools, const index_t* indices, operation_t& op, iris_sequence<i...>)
+			-> decltype(op(pos, std::get<i>(pools)->get(indices[i])...), void()) {
+			op(pos, std::get<i>(pools)->get(indices[i])...);
+		}
+
+		template <typename pools_t, typename index_t, typename operation_t, size_t... i>
+		static void invoke_pools_indexed(size_t pos, pools_t& pools, const index_t* indices, operation_t& op, iris_sequence<i...> seq) {
+			invoke_pools_indexed_impl(0, pos, pools, indices, op, seq);
 		}
 	}
 
@@ -233,7 +262,7 @@ namespace iris {
 
 			auto ip = entity_components.begin();
 			const auto ec_end = entity_components.end();
-			auto pools = std::tie(component<for_components_t>()...);
+			auto pools = std::make_tuple(&component<for_components_t>()...);
 			size_t matched = 0;
 			size_t pos = 0;
 			entity_t prev{};
@@ -241,13 +270,7 @@ namespace iris {
 				const entity_t e = *p;
 				IRIS_ASSERT(p == begin || !(e < prev));
 				prev = e;
-				while (ip != ec_end && ip->first < e) {
-					if (ec_end - ip > 8 && (ip + 8)->first < e) {
-						ip = std::lower_bound(ip, ec_end, iris_key_value_t<entity_t, index_t>(e));
-						break;
-					}
-					++ip;
-				}
+				ip = advance_entity_cursor(ip, ec_end, e);
 				if (ip != ec_end && ip->first == e && ip->second != ~(index_t)0) {
 					invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
 					++matched;
@@ -615,125 +638,135 @@ namespace iris {
 		}
 
 		template <typename... for_components_t, typename operation_t>
-		void filter(entity_t entity, operation_t&& op) {
+		bool filter(entity_t entity, operation_t&& op) {
 			entity_t arr[1] = { entity };
-			filter<for_components_t...>(&arr[0], &arr[0] + 1, std::forward<operation_t>(op));
+			return filter<for_components_t...>(&arr[0], &arr[0] + 1, std::forward<operation_t>(op)) != 0;
 		}
 
 		template <typename... for_components_t, typename iterator_t, typename operation_t>
-		void filter(iterator_t begin, iterator_t end, operation_t&& op) {
+		size_t filter(iterator_t begin, iterator_t end, operation_t&& op) {
 			auto guard = read_fence();
+			size_t matched = 0;
 
 			for (size_t i = 0; i < system_infos.size(); i++) {
 				auto& system_info = system_infos[i];
-				auto iterators_begin = std::make_tuple(typename iris_queue_quick_list_t<for_components_t, allocator_t>::iterator()...);
-				auto iterators_end = std::make_tuple(typename iris_queue_quick_list_t<for_components_t, allocator_t>::iterator()...);
+				std::tuple<iris_queue_quick_list_t<for_components_t, allocator_t>*...> pools;
 
-				if (match_iterators<decltype(iterators_begin), 0, for_components_t...>(iterators_begin, iterators_end, system_info)) {
+				if (match_pools<decltype(pools), 0, for_components_t...>(pools, system_info)) {
 					auto& entity_components = *system_info.entity_components;
 					auto ip = entity_components.begin();
-					iterator_t p = begin;
-					auto it = iterators_begin;
-
-					size_t last_index = 0;
-					while (p < end) {
-						ip = iris_binary_find(ip, entity_components.end(), *p);
-						if (ip == entity_components.end() || ip->second == ~index_t(0)) {
-							break;
+					const auto ec_end = entity_components.end();
+					size_t pos = 0;
+					entity_t prev{};
+					for (iterator_t p = begin; p != end; ++p, ++pos) {
+						const entity_t e = *p;
+						IRIS_ASSERT(p == begin || !(e < prev));
+						prev = e;
+						ip = advance_entity_cursor(ip, ec_end, e);
+						if (ip != ec_end && ip->first == e && ip->second != ~(index_t)0) {
+							invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
+							++matched;
 						}
-
-						if (last_index < ip->second) {
-							it = iterators_begin;
-							last_index = 0;
-						}
-
-						step_iterators(it, ip->second - last_index);
-						do_operation(it, op, iris_make_sequence<std::tuple_size<decltype(iterators_begin)>::value>());
-						++p;
 					}
 				}
 			}
-		}
 
-		template <size_t i, typename entity_iterator_t, typename iterators_t>
-		bool locate_iterators_joined(entity_iterator_t p, iterators_t& it, iterators_t& iterators_begin, size_t last_indices[], std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[], typename std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>::iterator* ips) {
-			return true;
-		}
-
-		template <size_t i, typename first_component_t, typename... components_t, typename entity_iterator_t, typename iterators_t>
-		bool locate_iterators_joined(entity_iterator_t p, iterators_t& it, iterators_t& iterators_begin, size_t last_indices[], std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[], typename std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>::iterator* ips) {
-			auto& entity_components_slice = *(entity_components[i]);
-			auto ip = ips[i];
-
-			size_t& last_index = last_indices[i];
-			ip = iris_binary_find(ip, entity_components_slice.end(), *p);
-			if (ip == entity_components_slice.end() || ip->second == ~index_t(0)) {
-				return false;
-			}
-
-			ips[i] = ip;
-			if (last_index < ip->second) {
-				std::get<i>(it) = std::get<i>(iterators_begin);
-				last_index = 0;
-			}
-
-			step_iterators(it, ip->second - last_index);
-			return locate_iterators_joined<i - 1, components_t...>(p, it, iterators_begin, last_indices, entity_components, ips);
+			return matched;
 		}
 
 		template <typename... for_components_t, typename iterator_t, typename operation_t>
-		void filter_joined(iterator_t begin, iterator_t end, operation_t&& op) {
+		size_t filter_joined(iterator_t begin, iterator_t end, operation_t&& op) {
 			auto guard = read_fence();
-			auto iterators_begin = std::make_tuple(typename iris_queue_quick_list_t<for_components_t, allocator_t>::iterator()...);
-			auto iterators_end = std::make_tuple(typename iris_queue_quick_list_t<for_components_t, allocator_t>::iterator()...);
+			std::tuple<iris_queue_quick_list_t<for_components_t, allocator_t>*...> pools;
 
-			std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[sizeof...(for_components_t)] = { nullptr };
-			typename std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>::iterator ips[sizeof...(for_components_t)] = {};
+			using entity_components_vec_t = std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>;
+			entity_components_vec_t* entity_components[sizeof...(for_components_t)] = { nullptr };
+			size_t total_count = 0;
 			for (size_t i = 0; i < system_infos.size(); i++) {
 				auto& system_info = system_infos[i];
-				size_t total_count = match_iterators_joined<decltype(iterators_begin), 0, for_components_t...>(iterators_begin, iterators_end, system_info, entity_components);
+				total_count = match_pools_joined<decltype(pools), 0, for_components_t...>(pools, system_info, entity_components);
 				if (total_count == sizeof...(for_components_t))
 					break;
 			}
 
+			if (total_count != sizeof...(for_components_t)) {
+				return 0;
+			}
+
+			typename entity_components_vec_t::iterator ips[sizeof...(for_components_t)] = {};
 			for (size_t j = 0; j < sizeof...(for_components_t); j++) {
 				ips[j] = entity_components[j]->begin();
 			}
 
-			size_t last_indices[sizeof...(for_components_t)] = { 0 };
-			auto it = std::make_tuple(typename iris_queue_quick_list_t<for_components_t, allocator_t>::iterator()...);
+			index_t indices[sizeof...(for_components_t)] = {};
+			size_t matched = 0;
+			size_t pos = 0;
+			entity_t prev{};
+			for (iterator_t p = begin; p != end; ++p, ++pos) {
+				const entity_t e = *p;
+				IRIS_ASSERT(p == begin || !(e < prev));
+				prev = e;
 
-			for (iterator_t p = begin; p != end; ++p) {
-				if (locate_iterators_joined<sizeof...(for_components_t) - 1, for_components_t...>(p, it, iterators_begin, last_indices, entity_components, ips)) {
-					do_operation(it, op, iris_make_sequence<std::tuple_size<decltype(iterators_begin)>::value>());
+				bool all_found = true;
+				for (size_t j = 0; j < sizeof...(for_components_t); j++) {
+					const auto ec_end = entity_components[j]->end();
+					auto ip = advance_entity_cursor(ips[j], ec_end, e);
+					ips[j] = ip;
+					if (ip == ec_end || ip->first != e || ip->second == ~(index_t)0) {
+						all_found = false;
+						break;
+					}
+					indices[j] = ip->second;
+				}
+
+				if (all_found) {
+					invoke_pools_indexed(pos, pools, indices, op, iris_make_sequence<sizeof...(for_components_t)>());
+					++matched;
 				}
 			}
+
+			return matched;
 		}
 
 		template <typename... for_components_t, typename operation_t>
-		void filter_joined(entity_t e, operation_t&& op) {
-			return filter_joined<for_components_t...>(&e, &e + 1, std::forward<operation_t>(op));
+		bool filter_joined(entity_t e, operation_t&& op) {
+			return filter_joined<for_components_t...>(&e, &e + 1, std::forward<operation_t>(op)) != 0;
 		}
 
-		template <typename iterators_t, size_t i>
-		size_t match_iterators_joined(iterators_t& iterators_begin, iterators_t& iterators_end, const system_info_t& system_info, std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[]) noexcept {
+		template <typename pools_t, size_t i>
+		bool match_pools(pools_t& pools, const system_info_t& system_info) noexcept {
+			return true;
+		}
+
+		template <typename pools_t, size_t i, typename first_component_t, typename... components_t>
+		bool match_pools(pools_t& pools, const system_info_t& system_info) noexcept {
+			size_t hash = get_type_hash<first_component_t>();
+			auto it = iris_binary_find(system_info.components.begin(), system_info.components.end(), hash);
+			if (it != system_info.components.end()) {
+				std::get<i>(pools) = reinterpret_cast<iris_queue_quick_list_t<first_component_t, allocator_t>*>(it->second);
+				return match_pools<pools_t, i + 1, components_t...>(pools, system_info);
+			} else {
+				return false;
+			}
+		}
+
+		template <typename pools_t, size_t i>
+		size_t match_pools_joined(pools_t& pools, const system_info_t& system_info, std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[]) noexcept {
 			return 0;
 		}
 
-		template <typename iterators_t, size_t i, typename first_component_t, typename... components_t>
-		size_t match_iterators_joined(iterators_t& iterators_begin, iterators_t& iterators_end, const system_info_t& system_info, std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[]) noexcept {
+		template <typename pools_t, size_t i, typename first_component_t, typename... components_t>
+		size_t match_pools_joined(pools_t& pools, const system_info_t& system_info, std::vector<iris_key_value_t<entity_t, index_t>, vector_allocator_t<iris_key_value_t<entity_t, index_t>>>* entity_components[]) noexcept {
 			if (entity_components[i] == nullptr) {
 				size_t hash = get_type_hash<first_component_t>();
 				auto it = iris_binary_find(system_info.components.begin(), system_info.components.end(), hash);
 				if (it != system_info.components.end()) {
-					auto* list = reinterpret_cast<iris_queue_quick_list_t<first_component_t, allocator_t>*>(it->second);
-					std::get<i>(iterators_begin) = list->begin();
-					std::get<i>(iterators_end) = list->end();
+					std::get<i>(pools) = reinterpret_cast<iris_queue_quick_list_t<first_component_t, allocator_t>*>(it->second);
 					entity_components[i] = system_info.entity_components;
 				}
 			}
 
-			return (size_t)(entity_components[i] != nullptr) + match_iterators_joined<iterators_t, i + 1, components_t...>(iterators_begin, iterators_end, system_info, entity_components);
+			return (size_t)(entity_components[i] != nullptr) + match_pools_joined<pools_t, i + 1, components_t...>(pools, system_info, entity_components);
 		}
 
 	protected:
