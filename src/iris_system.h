@@ -250,12 +250,6 @@ namespace iris {
 			return filter<for_components_t...>(&arr[0], &arr[0] + 1, std::forward<operation_t>(op)) == 1;
 		}
 
-		// Monotonic sorted-range filter: acquires ONE read fence for the entire
-		// sorted [begin, end) entity range and advances a single cursor across
-		// entity_components (O(1) sequential probe for dense IDs, galloping
-		// lower_bound on gaps). Skips missing/tombstoned entities, invokes
-		// op(components&...) or op(size_t input_index, components&...) for each
-		// present entity, and returns matched count.
 		template <typename... for_components_t, typename iterator_t, typename operation_t>
 		size_t filter(iterator_t begin, iterator_t end, operation_t&& op) {
 			auto guard = read_fence();
@@ -527,7 +521,7 @@ namespace iris {
 
 		// Every block of a system_info_t follows vector_allocator_t (the index
 		// table included), so a hub on a ROUTED allocator (a snapshot region)
-		// keeps ALL of its storage there — nothing host-heap to dangle after a
+		// keeps ALL of its storage there nothing host-heap to dangle after a
 		// rollback. The table is built with system_infos' own allocator instance.
 		using components_t = std::vector<iris_key_value_t<size_t, void*>, vector_allocator_t<iris_key_value_t<size_t, void*>>>;
 
