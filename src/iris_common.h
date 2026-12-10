@@ -2208,15 +2208,6 @@ namespace iris {
 		}
 	
 		// Chain a new node_t at the head and return it (empty, ready for pushes).
-		// The node starts at the list's CURRENT end index, not at
-		// iterator_counter: after pops the head node reuses freed ring slots
-		// with monotonically increasing indices, so it may already hold indices
-		// past the window iterator_counter was last advanced to (a node that
-		// was full, lost entries and was pushed again). Starting the new node
-		// at the stale counter made the two nodes' index ranges OVERLAP - the
-		// quick-list get() then resolved a live slot to the wrong node and
-		// tripped iris_queue_t::get's range assert (Space ECS component pools:
-		// fill a node, remove entries, insert again).
 		node_t* chain_node() {
 			const size_t begin = push_head->end_index();
 			node_t* p = node_allocator_t::allocate(1);
