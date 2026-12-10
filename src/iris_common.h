@@ -2207,6 +2207,34 @@ namespace iris {
 			}
 		}
 	
+		// Chain a new node_t at the head and return it (empty, ready for pushes).
+		// The node starts at the list's CURRENT end index, not at
+		// iterator_counter: after pops the head node reuses freed ring slots
+		// with monotonically increasing indices, so it may already hold indices
+		// past the window iterator_counter was last advanced to (a node that
+		// was full, lost entries and was pushed again). Starting the new node
+		// at the stale counter made the two nodes' index ranges OVERLAP - the
+		// quick-list get() then resolved a live slot to the wrong node and
+		// tripped iris_queue_t::get's range assert (Space ECS component pools:
+		// fill a node, remove entries, insert again).
+		node_t* chain_node() {
+			const size_t begin = push_head->end_index();
+			node_t* p = node_allocator_t::allocate(1);
+			new (p) node_t(static_cast<node_allocator_t&>(*this), begin);
+			iterator_counter = node_t::step_counter(begin, element_count);
+
+			// chain new node_t at head.
+			push_head->next = p;
+
+			if (enable_memory_fence) {
+				std::atomic_thread_fence(std::memory_order_release);
+			}
+
+			push_head = p;
+			invoke_node_insert<listener_t>(p);
+			return p;
+		}
+
 		template <typename input_element_t>
 		element_t* push(input_element_t&& t) noexcept(noexcept(std::declval<node_t>().push(std::forward<input_element_t>(t)))) {
 			auto guard = in_fence();
@@ -2216,21 +2244,7 @@ namespace iris {
 			// exact cross-line full() read only happens once per capacity window.)
 			element_t* w = push_head->push(std::forward<input_element_t>(t));
 			if (w == nullptr) {
-				node_t* p = node_allocator_t::allocate(1);
-				new (p) node_t(static_cast<node_allocator_t&>(*this), iterator_counter);
-
-				iterator_counter = node_t::step_counter(iterator_counter, element_count);
-				w = p->push(std::forward<input_element_t>(t));
-
-				// chain new node_t at head.
-				push_head->next = p;
-
-				if (enable_memory_fence) {
-					std::atomic_thread_fence(std::memory_order_release);
-				}
-
-				push_head = p;
-				invoke_node_insert<listener_t>(p);
+				w = chain_node()->push(std::forward<input_element_t>(t));
 			}
 
 			return w;
@@ -2243,21 +2257,7 @@ namespace iris {
 
 			while (from != to) {
 				// full
-				node_t* p = node_allocator_t::allocate(1);
-				new (p) node_t(static_cast<node_allocator_t&>(*this), iterator_counter);
-
-				iterator_counter = node_t::step_counter(iterator_counter, element_count);
-				from = p->push(from, to);
-
-				// chain new node_t at head.
-				push_head->next = p;
-
-				if (enable_memory_fence) {
-					std::atomic_thread_fence(std::memory_order_release);
-				}
-
-				push_head = p;
-				invoke_node_insert<listener_t>(p);
+				from = chain_node()->push(from, to);
 			}
 
 			return from;
@@ -2272,21 +2272,7 @@ namespace iris {
 
 			while (from != to) {
 				// full
-				node_t* p = node_allocator_t::allocate(1);
-				new (p) node_t(static_cast<node_allocator_t&>(*this), iterator_counter);
-
-				iterator_counter = node_t::step_counter(iterator_counter, element_count);
-				from = p->push_stream(from, to);
-
-				// chain new node_t at head.
-				push_head->next = p;
-
-				if (enable_memory_fence) {
-					std::atomic_thread_fence(std::memory_order_release);
-				}
-
-				push_head = p;
-				invoke_node_insert<listener_t>(p);
+				from = chain_node()->push_stream(from, to);
 			}
 
 			return from;
@@ -2859,14 +2845,40 @@ namespace iris {
 			}
 		}
 
+		// Locate the node owning `index`. Nodes are chained in increasing index
+		// order with DISJOINT live ranges [begin_index(), end_index()) (every
+		// node is chained at the previous head's end index), but a range is NOT
+		// aligned to element_count windows: the ring reuses freed slots with
+		// monotonically increasing indices, so a node that was popped from and
+		// pushed again spans past its first window. The former
+		// nodes[(index - base) / element_count] lookup therefore picked a
+		// neighbour for those indices - a Debug range assert in
+		// iris_queue_t::get, or a wrong component in release builds.
+		node_t* locate_node(size_t index) const noexcept {
+			size_t lo = 0;
+			size_t hi = nodes.size();
+			while (lo < hi) {
+				size_t mid = lo + (hi - lo) / 2;
+				if (nodes[mid]->end_index() <= index) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+
+			// An index past the list end resolves to the head, whose get()
+			// reports the out-of-range slot (same contract as the base class).
+			return lo < nodes.size() ? nodes[lo] : base_t::push_head;
+		}
+
 		const element_t& get(size_t index) const noexcept {
 			auto guard = base_t::out_fence();
-			return nodes[(index - (base_t::pop_head->begin_index() - base_t::pop_head->begin_index() % base_t::element_count)) / base_t::element_count]->get(index);
+			return locate_node(index)->get(index);
 		}
 
 		element_t& get(size_t index) noexcept {
 			auto guard = base_t::out_fence();
-			return nodes[(index - (base_t::pop_head->begin_index() - base_t::pop_head->begin_index() % base_t::element_count)) / base_t::element_count]->get(index);
+			return locate_node(index)->get(index);
 		}
 
 		void node_insert(node_t* node) {
