@@ -3634,12 +3634,27 @@ namespace iris {
 			return 0;
 		}
 
+		template <typename owner_t>
+		static owner_t* check_property_owner(lua_State* L) {
+			owner_t* object = get_variable<owner_t*>(L, 1);
+			if (object == nullptr) {
+				syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
+				return nullptr;
+			}
+
+			if constexpr (has_lua_check<owner_t>::value) {
+				if (!iris_lua_traits_t<owner_t>::type::lua_check(iris_lua_t(L), 1, object)) {
+					syserror(L, "error.parameter", "Property owner of type %s is invalid or inaccessible.\n", get_lua_name<owner_t>());
+					return nullptr;
+				}
+			}
+
+			return object;
+		}
+
 		template <typename prop_t, typename type_t>
 		static int property_get_proxy_dispatch(lua_State* L, prop_t prop) {
-			type_t* object = get_variable<type_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<type_t>());
-			}
+			type_t* object = check_property_owner<type_t>(L);
 
 			using value_t = decltype(object->*prop);
 			stack_guard_t guard(L, 1);
@@ -3654,10 +3669,7 @@ namespace iris {
 
 		template <typename prop_t, typename type_t>
 		static int property_set_proxy_dispatch(lua_State* L, prop_t prop) {
-			type_t* object = get_variable<type_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<type_t>());
-			}
+			type_t* object = check_property_owner<type_t>(L);
 
 			using value_t = decltype(object->*prop);
 			check_required_parameters<std::remove_reference_t<value_t>>(L, 0, 0, false, 3, true);
@@ -3711,10 +3723,7 @@ namespace iris {
 			static_assert(!std::is_void_v<typename traits_t::result>, "A property getter must not return void.");
 			static_assert(traits_t::arg_count == 0, "A property getter must take no arguments besides the owner.");
 
-			owner_t* object = get_variable<owner_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
-			}
+			owner_t* object = check_property_owner<owner_t>(L);
 
 			stack_guard_t guard(L, 1);
 			if constexpr (std::is_member_function_pointer_v<decltype(getter)>) {
@@ -3781,10 +3790,7 @@ namespace iris {
 			getter_t* functor = reinterpret_cast<getter_t*>(lua_touserdata(L, lua_upvalueindex(1)));
 			IRIS_ASSERT(functor != nullptr);
 
-			owner_t* object = get_variable<owner_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
-			}
+			owner_t* object = check_property_owner<owner_t>(L);
 
 			using first_t = std::tuple_element_t<0, typename functor_property_traits_t<decltype(&getter_t::operator ())>::args_tuple>;
 			stack_guard_t guard(L, 1);
@@ -3803,10 +3809,7 @@ namespace iris {
 			setter_t* functor = reinterpret_cast<setter_t*>(lua_touserdata(L, lua_upvalueindex(1)));
 			IRIS_ASSERT(functor != nullptr);
 
-			owner_t* object = get_variable<owner_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
-			}
+			owner_t* object = check_property_owner<owner_t>(L);
 
 			using traits_t = functor_property_traits_t<decltype(&setter_t::operator ())>;
 			using first_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
@@ -3833,10 +3836,7 @@ namespace iris {
 			static_assert(traits_t::arg_count == 1, "A property setter must take exactly one value argument besides the owner.");
 			using value_t = remove_cvref_t<std::tuple_element_t<0, typename traits_t::args_tuple>>;
 
-			owner_t* object = get_variable<owner_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
-			}
+			owner_t* object = check_property_owner<owner_t>(L);
 
 			if (!check_required_parameters<value_t>(L, 0, 0, false, 3, true)) {
 				return syserror(L, "error.parameter", "Invalid value for property of type %s.\n", get_lua_name<value_t>());
@@ -3868,10 +3868,7 @@ namespace iris {
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			using member_t = typename traits_t::value;
 
-			owner_t* object = get_variable<owner_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
-			}
+			owner_t* object = check_property_owner<owner_t>(L);
 
 			return push_proxy_view_variable<proxy_view_t<member_t>>(L, &(object->*ptr), lua_absindex(L, 1));
 		}
@@ -3884,10 +3881,7 @@ namespace iris {
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			using member_t = typename traits_t::value; // non-const: __set is only registered for non-const members
 
-			owner_t* object = get_variable<owner_t*>(L, 1);
-			if (object == nullptr) {
-				return syserror(L, "error.parameter", "The first parameter of a property must be a C++ instance of type %s.\n", get_lua_name<owner_t>());
-			}
+			owner_t* object = check_property_owner<owner_t>(L);
 
 			member_t& member = object->*ptr;
 
