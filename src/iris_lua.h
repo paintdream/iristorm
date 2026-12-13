@@ -909,21 +909,27 @@ namespace iris {
 			std::atomic<uint32_t> ref_count = 0;
 		};
 
-		static void push_shared_local_cache(lua_State* L) {
+		static bool push_shared_local_cache(lua_State* L) {
 			lua_pushliteral(L, "__iris_shared_local_views__");
 			lua_rawget(L, LUA_REGISTRYINDEX);
-			if (!lua_istable(L, -1)) {
-				lua_pop(L, 1);
-				lua_newtable(L);
-				lua_newtable(L);
-				lua_pushliteral(L, "__mode");
-				lua_pushliteral(L, "v");
-				lua_rawset(L, -3);
-				lua_setmetatable(L, -2);
-				lua_pushliteral(L, "__iris_shared_local_views__");
-				lua_pushvalue(L, -2);
-				lua_rawset(L, LUA_REGISTRYINDEX);
+			if (lua_istable(L, -1)) {
+				return true;
 			}
+			if (lua_isboolean(L, -1) && !lua_toboolean(L, -1)) {
+				lua_pop(L, 1);
+				return false;
+			}
+			lua_pop(L, 1);
+			lua_newtable(L);
+			lua_newtable(L);
+			lua_pushliteral(L, "__mode");
+			lua_pushliteral(L, "v");
+			lua_rawset(L, -3);
+			lua_setmetatable(L, -2);
+			lua_pushliteral(L, "__iris_shared_local_views__");
+			lua_pushvalue(L, -2);
+			lua_rawset(L, LUA_REGISTRYINDEX);
+			return true;
 		}
 
 		template <typename type_t>
@@ -932,19 +938,21 @@ namespace iris {
 			static int lua_tostack(iris_lua_t lua, subtype_t&& variable) {
 				lua_State* L = lua.get_state();
 				type_t* obj = const_cast<type_t*>(static_cast<const type_t*>(&variable));
-				push_shared_local_cache(L);
-				lua_pushlightuserdata(L, static_cast<void*>(obj));
+				if (push_shared_local_cache(L)) {
+					lua_pushlightuserdata(L, static_cast<void*>(obj));
 #if LUA_VERSION_NUM <= 502
-				lua_rawget(L, -2);
-				if (lua_type(L, -1) != LUA_TNIL) {
+					lua_rawget(L, -2);
+					if (lua_type(L, -1) != LUA_TNIL) {
 #else
-				if (lua_rawget(L, -2) != LUA_TNIL) {
+					if (lua_rawget(L, -2) != LUA_TNIL) {
 #endif
-					lua_remove(L, -2);
-					return 1;
+						lua_remove(L, -2);
+						return 1;
+					}
+
+					lua_pop(L, 2);
 				}
 
-				lua_pop(L, 2);
 				lua.template native_push_registry_object_view<type_t>(obj);
 				return 1;
 			}
@@ -956,11 +964,12 @@ namespace iris {
 
 				lua_State* L = lua.get_state();
 				int abs_index = lua_absindex(L, index);
-				push_shared_local_cache(L);
-				lua_pushlightuserdata(L, static_cast<void*>(obj));
-				lua_pushvalue(L, abs_index);
-				lua_rawset(L, -3);
-				lua_pop(L, 1);
+				if (push_shared_local_cache(L)) {
+					lua_pushlightuserdata(L, static_cast<void*>(obj));
+					lua_pushvalue(L, abs_index);
+					lua_rawset(L, -3);
+					lua_pop(L, 1);
+				}
 			}
 
 			template <typename subtype_t>
@@ -2507,16 +2516,19 @@ namespace iris {
 			}
 		}
 
-		// A registered (lua_registar) type is a reference-managed object, so it can never
-		// be materialised by value through the default lua_fromstack. Resolve it according to
-		// how the C++ parameter was declared so that every form binds cleanly:
+		// A registered (lua_registar) type without custom iris_lua_traits_t value
+		// conversion is a reference-managed object, so it can never be materialised
+		// by value through the default lua_fromstack. Resolve it according to how
+		// the C++ parameter was declared so that every form binds cleanly:
 		//   - by value / const by value  (type_t value / const type_t value)  -> moved by value
 		//   - rvalue ref                 (type_t&& value / const type_t&&)     -> moved by value (take)
 		//   - lvalue ref / const ref     (type_t& / const type_t& value)      -> lvalue reference
-		// Non-registrar types keep their existing by-value conversion (e.g. const int& -> int).
+		// Types with custom iris_lua_traits_t (whose lua_fromstack returns by value)
+		// and non-registrar types keep by-value conversion (e.g. const glm::vec3& ->
+		// glm::vec3, const int& -> int) so get_variable never returns a dangling reference.
 		template <typename type_t>
 		using cast_arg_type_t = std::conditional_t<
-			has_lua_registar<remove_cvref_t<type_t>>::value && std::is_lvalue_reference_v<type_t>,
+			has_lua_registar<remove_cvref_t<type_t>>::value && !iris_lua_traits_t<remove_cvref_t<type_t>>::value && std::is_lvalue_reference_v<type_t>,
 			type_t,
 			remove_cvref_t<type_t>>;
 		
@@ -3515,6 +3527,10 @@ namespace iris {
 				lua_pop(L, 1);
 				return alive;
 			}
+			if (lua_isboolean(L, -1) && !lua_toboolean(L, -1)) {
+				lua_pop(L, 1);
+				return nullptr;
+			}
 			lua_pop(L, 1);
 
 			auto alive = std::make_shared<std::atomic<bool>>(true);
@@ -3582,7 +3598,7 @@ namespace iris {
 				if constexpr (!std::is_void_v<return_t>) {
 					coroutine.complete([L, self, token](void* address, return_t&& value) {
 						IRIS_PROFILE_SCOPE(__FUNCTION__);
-						if (!token->vm_alive->load(std::memory_order_acquire)) {
+						if (token->vm_alive && !token->vm_alive->load(std::memory_order_acquire)) {
 							return;
 						}
 						if (!token->active.exchange(false, std::memory_order_acq_rel)) {
@@ -3638,7 +3654,7 @@ namespace iris {
 				} else {
 					coroutine.complete([L, self, token](void* address) {
 						IRIS_PROFILE_SCOPE(__FUNCTION__);
-						if (!token->vm_alive->load(std::memory_order_acquire)) {
+						if (token->vm_alive && !token->vm_alive->load(std::memory_order_acquire)) {
 							return;
 						}
 						if (!token->active.exchange(false, std::memory_order_acq_rel)) {

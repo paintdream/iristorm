@@ -1664,12 +1664,17 @@ namespace iris {
 		template <typename callable_t>
 		typename std::enable_if<is_large_task<callable_t>::value, task_base_t*>::type new_task(callable_t&& func) {
 			large_task_t* task = large_task_allocator.allocate(1);
-			try {
-				new (task) large_task_t(std::forward<callable_t>(func), nullptr, 0);
-			} catch (...) {
-				large_task_allocator.deallocate(task, 1);
-				throw;
-			}
+			struct alloc_guard_t {
+				large_task_allocator_t& alloc;
+				large_task_t* ptr;
+				~alloc_guard_t() noexcept {
+					if (ptr != nullptr) {
+						alloc.deallocate(ptr, 1);
+					}
+				}
+			} alloc_guard{ large_task_allocator, task };
+			new (task) large_task_t(std::forward<callable_t>(func), nullptr, 0);
+			alloc_guard.ptr = nullptr;
 			task_count.fetch_add(1, std::memory_order_relaxed);
 
 			return task;
@@ -1690,12 +1695,17 @@ namespace iris {
 			normal_task_t* raw = current_allocator.allocate(1);
 			task_t<decayed_t>* task = reinterpret_cast<task_t<decayed_t>*>(raw);
 			static_assert(sizeof(task_t<decayed_t>) == sizeof(normal_task_t), "Task size mismatch!");
-			try {
-				new (task) task_t<decayed_t>(std::forward<callable_t>(func), nullptr, index + 1);
-			} catch (...) {
-				current_allocator.deallocate(raw, 1);
-				throw;
-			}
+			struct alloc_guard_t {
+				task_allocator_t& alloc;
+				normal_task_t* ptr;
+				~alloc_guard_t() noexcept {
+					if (ptr != nullptr) {
+						alloc.deallocate(ptr, 1);
+					}
+				}
+			} alloc_guard{ current_allocator, raw };
+			new (task) task_t<decayed_t>(std::forward<callable_t>(func), nullptr, index + 1);
+			alloc_guard.ptr = nullptr;
 			task_count.fetch_add(1, std::memory_order_relaxed);
 
 			return task;

@@ -192,28 +192,39 @@ namespace iris {
 				entity_components.reserve(next_cap);
 			}
 
-			size_t pushed_count = 0;
-			try {
-				emplace_components<sizeof...(components_t)>(pushed_count, std::forward<elements_t>(t)...);
-
-				// The new component lives at the just-pushed slot
-				// (entities.end_index() before entities.push()).
-				const index_t new_index = iris_verify_cast<index_t>(entities.end_index());
-				IRIS_ASSERT(new_index != ~(index_t)0);
-				entities.push(entity);
-				if (reuse_tombstone) {
-					// Re-locate the entry after the reserve (the old iterator may
-					// be dangling) and point it at the new slot.
-					auto it = iris_binary_find(entity_components.begin(), entity_components.end(), entity);
-					IRIS_ASSERT(it != entity_components.end());
-					it->second = new_index;
-				} else {
-					iris_binary_insert(entity_components, iris_make_key_value(entity, new_index));
+			struct rollback_guard_t {
+				iris_system_t& self;
+				size_t pushed_count = 0;
+				bool pushed_entity = false;
+				bool committed = false;
+				~rollback_guard_t() noexcept {
+					if (!committed) {
+						if (pushed_entity) {
+							self.entities.pop();
+						}
+						self.rollback_pushed_components<0>(pushed_count);
+					}
 				}
-			} catch (...) {
-				rollback_pushed_components<0>(pushed_count);
-				throw;
+			} rollback_guard{ *this };
+
+			emplace_components<sizeof...(components_t)>(rollback_guard.pushed_count, std::forward<elements_t>(t)...);
+
+			// The new component lives at the just-pushed slot
+			// (entities.end_index() before entities.push()).
+			const index_t new_index = iris_verify_cast<index_t>(entities.end_index());
+			IRIS_ASSERT(new_index != ~(index_t)0);
+			entities.push(entity);
+			rollback_guard.pushed_entity = true;
+			if (reuse_tombstone) {
+				// Re-locate the entry after the reserve (the old iterator may
+				// be dangling) and point it at the new slot.
+				auto it = iris_binary_find(entity_components.begin(), entity_components.end(), entity);
+				IRIS_ASSERT(it != entity_components.end());
+				it->second = new_index;
+			} else {
+				iris_binary_insert(entity_components, iris_make_key_value(entity, new_index));
 			}
+			rollback_guard.committed = true;
 
 			return false;
 		}
