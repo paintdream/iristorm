@@ -42,6 +42,7 @@ namespace iris {
 	struct iris_overlap_t {
 		using index_t = index_type_t;
 		static constexpr index_t size = prim_size;
+		static_assert(size >= 2 && (size % 2) == 0, "iris_overlap_t size must be even and >= 2");
 
 		static constexpr auto get(const element_t& v, index_t index) noexcept -> decltype(v.first[0]) {
 			return index < size / 2 ? v.first[index] : v.second[index - size / 2];
@@ -100,14 +101,18 @@ namespace iris {
 			}
 		}
 
-		static size_t interleave(const long* data, size_t len) {
-			long level = sizeof(size_t) * 8 / (long)len;
-			long bit_mask = 1 << level;
+		static size_t interleave(const size_t* data, size_t len) noexcept {
+			const size_t level = (sizeof(size_t) * 8) / len;
+			if (level == 0) {
+				return 0;
+			}
+
+			size_t bit_mask = size_t(1) << (level - 1);
 			size_t code = 0;
 
-			for (long n = 0; n < level; n++) {
+			for (size_t n = 0; n < level; n++) {
 				for (size_t k = 0; k < len; k++) {
-					code = (code << 1) | static_cast<size_t>(!!(data[k] & bit_mask));
+					code = (code << 1) | static_cast<size_t>((data[k] & bit_mask) != 0);
 				}
 
 				bit_mask >>= 1;
@@ -116,24 +121,38 @@ namespace iris {
 			return code;
 		}
 
-		static constexpr index_t next_index(index_t index) {
+		static constexpr index_t next_index(index_t index) noexcept {
 			return (index + 1) % size;
 		}
 
-		static size_t encode(const element_t& box, const element_t& value) {
-			long level = sizeof(size_t) * 8 / (long)size;
-			long range = (1 << (level + 1)) - 1;
-			long quantized_values[size];
+		static size_t encode(const element_t& box, const element_t& value) noexcept {
+			const size_t level = (sizeof(size_t) * 8) / static_cast<size_t>(size);
+			const size_t range = (level >= sizeof(size_t) * 8) ? ~size_t(0) : ((size_t(1) << level) - 1);
+			size_t quantized_values[size];
 
 			for (index_t i = 0; i < size / 2; i++) {
-				quantized_values[i] = std::max((long)0, std::min(range, (long)(range * (get(value, i) - get(box, i)) / (get(box, i + size / 2) - get(box, i)))));
+				const double span = static_cast<double>(get(box, i + size / 2)) - static_cast<double>(get(box, i));
+				if (span <= 0.0) {
+					quantized_values[i] = 0;
+				} else {
+					const double ratio = (static_cast<double>(get(value, i)) - static_cast<double>(get(box, i))) / span;
+					const double clamped = (ratio > 0.0) ? (ratio < 1.0 ? ratio : 1.0) : 0.0;
+					quantized_values[i] = static_cast<size_t>(clamped * static_cast<double>(range));
+				}
 			}
 
 			for (index_t i = size / 2; i < size; i++) {
-				quantized_values[i] = std::max((long)0, std::min(range, (long)(range * (get(value, i) - get(box, i - size / 2)) / (get(box, i) - get(box, i - size / 2)))));
+				const double span = static_cast<double>(get(box, i)) - static_cast<double>(get(box, i - size / 2));
+				if (span <= 0.0) {
+					quantized_values[i] = 0;
+				} else {
+					const double ratio = (static_cast<double>(get(value, i)) - static_cast<double>(get(box, i - size / 2))) / span;
+					const double clamped = (ratio > 0.0) ? (ratio < 1.0 ? ratio : 1.0) : 0.0;
+					quantized_values[i] = static_cast<size_t>(clamped * static_cast<double>(range));
+				}
 			}
 
-			return interleave(quantized_values, size);
+			return interleave(quantized_values, static_cast<size_t>(size));
 		}
 	};
 
@@ -194,7 +213,9 @@ namespace iris {
 
 			// replace links
 			std::swap(key_index, p->key_index);
-			std::swap(links, p->links);
+			std::swap(parent_node, p->parent_node);
+			std::swap(left_node, p->left_node);
+			std::swap(right_node, p->right_node);
 			return new_root;
 		}
 
@@ -231,39 +252,13 @@ namespace iris {
 		}
 
 		template <bool right_skew, typename query_key_t, typename queryer_t, typename culler_t>
-		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) noexcept(noexcept(queryer(std::declval<iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>()))) {
-			for (iris_tree_t* p = this; p != nullptr; p = (right_skew ? p->right_node : p->left_node)) {
-				if (!culler(target_key))
-					break;
-
-				// found the object wanted, break
-				if (culler(p->get_key()) && !queryer(*p)) {
-					return false;
-				}
-
-				// culling
-				auto save = meta::template split_push<right_skew>(target_key, p->get_key(), p->get_index());
-
-				if /* constexpr */ (right_skew) {
-					// cull right in left node
-					if (p->left_node != nullptr && !p->left_node->template query<right_skew>(target_key, queryer, culler)) {
-						return false;
-					}
-				} else {
-					// cull left in right node
-					if (p->right_node != nullptr && !p->right_node->template query<right_skew>(target_key, queryer, culler)) {
-						return false;
-					}
-				}
-
-				meta::split_pop(target_key, p->get_index(), save);
-			}
-
-			return true;
+		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) noexcept(noexcept(queryer(std::declval<iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>())) && std::is_nothrow_constructible<key_t, query_key_t&&>::value) {
+			key_t local_key(std::forward<query_key_t>(target_key));
+			return query_culled<right_skew>(local_key, queryer, culler);
 		}
 
 		template <bool right_skew, typename query_key_t, typename queryer_t, typename culler_t>
-		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) const noexcept(noexcept(queryer(std::declval<const iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>()))) {
+		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) const noexcept(noexcept(queryer(std::declval<const iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>())) && std::is_nothrow_constructible<key_t, query_key_t&&>::value) {
 			return const_cast<iris_tree_t*>(this)->template query<right_skew>(std::forward<query_key_t>(target_key), std::forward<queryer_t>(queryer), std::forward<culler_t>(culler));
 		}
 
@@ -299,6 +294,7 @@ namespace iris {
 		};
 
 		iris_tree_t* optimize() {
+			IRIS_ASSERT(get_parent() == nullptr);
 			// collect all nodes over the tree
 			std::vector<tree_code_t> all_nodes;
 			all_nodes.emplace_back(tree_code_t(this));
@@ -317,7 +313,9 @@ namespace iris {
 					all_nodes.emplace_back(tree_code_t(tree->right_node));
 				}
 
-				std::memset(&tree->links, 0, sizeof(tree->links));
+				tree->parent_node = nullptr;
+				tree->left_node = nullptr;
+				tree->right_node = nullptr;
 			}
 
 			// zip encoding
@@ -331,19 +329,22 @@ namespace iris {
 			// reconstruct tree
 			tree_code_t* root = &all_nodes[all_nodes.size() / 2];
 			root->tree->key_index = 0;
-			build(root->tree, &all_nodes[0], root, 1);
-			build(root->tree, root + 1, &all_nodes[0] + all_nodes.size(), 1);
+			const index_t next_dim = meta::next_index(0);
+			build(root->tree, &all_nodes[0], root, next_dim);
+			build(root->tree, root + 1, &all_nodes[0] + all_nodes.size(), next_dim);
 
 			return root->tree;
 		}
 
-		static iris_tree_t* rebuild(std::vector<iris_tree_t*>& nodes) noexcept {
+		static iris_tree_t* rebuild(std::vector<iris_tree_t*>& nodes) {
 			if (nodes.empty()) {
 				return nullptr;
 			}
 
 			for (iris_tree_t* node : nodes) {
-				std::memset(&node->links, 0, sizeof(node->links));
+				node->parent_node = nullptr;
+				node->left_node = nullptr;
+				node->right_node = nullptr;
 			}
 
 			auto box = meta::bound(nodes[0]->key);
@@ -361,12 +362,48 @@ namespace iris {
 
 			iris_tree_t* root = codes[codes.size() / 2].tree;
 			root->key_index = 0;
-			build(root, &codes[0], &codes[codes.size() / 2], 1);
-			build(root, &codes[codes.size() / 2] + 1, &codes[0] + codes.size(), 1);
+			const index_t next_dim = meta::next_index(0);
+			build(root, &codes[0], &codes[codes.size() / 2], next_dim);
+			build(root, &codes[codes.size() / 2] + 1, &codes[0] + codes.size(), next_dim);
 			return root;
 		}
 
 	protected:
+		template <bool right_skew, typename queryer_t, typename culler_t>
+		bool query_culled(key_t& target_key, queryer_t& queryer, culler_t& culler) noexcept(noexcept(queryer(std::declval<iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>()))) {
+			for (iris_tree_t* p = this; p != nullptr; p = (right_skew ? p->right_node : p->left_node)) {
+				if (!culler(target_key))
+					break;
+
+				// found the object wanted, break
+				if (culler(p->get_key()) && !queryer(*p)) {
+					return false;
+				}
+
+				// culling
+				auto save = meta::template split_push<right_skew>(target_key, p->get_key(), p->get_index());
+				bool cont = true;
+
+				if /* constexpr */ (right_skew) {
+					// cull right in left node
+					if (p->left_node != nullptr && !p->left_node->template query_culled<right_skew>(target_key, queryer, culler)) {
+						cont = false;
+					}
+				} else {
+					// cull left in right node
+					if (p->right_node != nullptr && !p->right_node->template query_culled<right_skew>(target_key, queryer, culler)) {
+						cont = false;
+					}
+				}
+
+				meta::split_pop(target_key, p->get_index(), save);
+				if (!cont) {
+					return false;
+				}
+			}
+
+			return true;
+		}
 		void set_parent(iris_tree_t* t) noexcept {
 			parent_node = t;
 		}
@@ -457,35 +494,28 @@ namespace iris {
 			return p;
 		}
 
-		// merge t to this
+		// merge t to this (iterative to avoid stack overflow on skewed trees)
 		void merge(iris_tree_t* t) noexcept {
 			IRIS_ASSERT(t->get_parent() == nullptr);
-			// which branch should be selected?
-			bool left = meta::compare(key, t->key, get_index());
-
-			iris_tree_t** ptr = left ? &left_node : &right_node;
-			if (*ptr == nullptr) {
-				*ptr = t;
-				t->set_parent(this);
-			} else {
-				// merge recursively
-				(*ptr)->merge(t);
+			iris_tree_t* cur = this;
+			while (true) {
+				bool left = meta::compare(cur->key, t->key, cur->get_index());
+				iris_tree_t** ptr = left ? &cur->left_node : &cur->right_node;
+				if (*ptr == nullptr) {
+					*ptr = t;
+					t->set_parent(cur);
+					return;
+				}
+				cur = *ptr;
 			}
 		}
 
 		key_t key;
 		index_t key_index;
 
-		union {
-			struct {
-				iris_tree_t* parent_node;
-				iris_tree_t* left_node;
-				iris_tree_t* right_node;
-			};
-			struct {
-				iris_tree_t* links[3];
-			} links;
-		};
+		iris_tree_t* parent_node;
+		iris_tree_t* left_node;
+		iris_tree_t* right_node;
 	};
 }
 

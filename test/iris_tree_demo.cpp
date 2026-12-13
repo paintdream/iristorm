@@ -175,6 +175,69 @@ static bool run_detach_reattach_case(size_t count, bool degenerate) {
 		}
 	}
 
+	printf("degenerate detach/reattach: all cases passed\n");
+	return true;
+}
+
+static bool test_tree_regressions() {
+	// 1. Coplanar / identical-position nodes (zero-span bounding box) & single-node optimize/rebuild
+	{
+		std::vector<sample_tree> coplanar(32);
+		for (size_t i = 0; i < coplanar.size(); i++) {
+			coplanar[i] = sample_tree(build_box(float3(5.0f, 5.0f, 5.0f), float3(5.0f, 5.0f, 5.0f)), static_cast<uint8_t>(i % 6));
+		}
+		sample_tree* root = &coplanar[0];
+		for (size_t i = 1; i < coplanar.size(); i++) {
+			coplanar[i].attach(root);
+		}
+		root = static_cast<sample_tree*>(root->optimize());
+		queryer q;
+		q.bounding = build_box(float3(4.0f, 4.0f, 4.0f), float3(6.0f, 6.0f, 6.0f));
+		root->query<true>(q.bounding, q);
+		if (q.count != coplanar.size()) {
+			printf("coplanar optimize: expected %zu, got %zu\n", coplanar.size(), q.count);
+			return false;
+		}
+
+		// single-node optimize
+		sample_tree single(build_box(float3(1.0f, 2.0f, 3.0f), float3(1.0f, 2.0f, 3.0f)), 0);
+		if (single.optimize() != &single) {
+			printf("single-node optimize failed\n");
+			return false;
+		}
+	}
+
+	// 2. query(..., culler) with early-exit preserves caller's target_key
+	{
+		std::vector<sample_tree> nodes(64);
+		for (size_t i = 0; i < nodes.size(); i++) {
+			float f = static_cast<float>(i);
+			nodes[i] = sample_tree(build_box(float3(f, f, f), float3(f + 1.0f, f + 1.0f, f + 1.0f)), static_cast<uint8_t>(i % 6));
+		}
+		sample_tree* root = &nodes[0];
+		for (size_t i = 1; i < nodes.size(); i++) {
+			nodes[i].attach(root);
+		}
+		root = static_cast<sample_tree*>(root->optimize());
+
+		box original = build_box(float3(-100.0f, -100.0f, -100.0f), float3(100.0f, 100.0f, 100.0f));
+		box target = original;
+		size_t visited = 0;
+		bool completed = root->query<true>(target, [&visited](const sample_tree::base&) {
+			return ++visited < 3; // early exit
+		}, [](const box&) {
+			return true;
+		});
+
+		bool same_box =
+			target.first.x == original.first.x && target.first.y == original.first.y && target.first.z == original.first.z &&
+			target.second.x == original.second.x && target.second.y == original.second.y && target.second.z == original.second.z;
+		if (completed || visited != 3 || !same_box) {
+			printf("culler query early-exit mutated target_key or bad count (%zu)\n", visited);
+			return false;
+		}
+	}
+
 	return true;
 }
 
@@ -240,6 +303,8 @@ int main(void) {
 	if (!run_detach_reattach_case<ptr_cmp_select>(10, false)) return -1;
 	if (!run_detach_reattach_case<always_true_select>(100, false)) return -1;
 	if (!run_detach_reattach_case<ptr_cmp_select>(100, false)) return -1;
+
+	if (!test_tree_regressions()) return -1;
 
 	printf("degenerate detach/reattach: all cases passed\n");
 	return 0;
