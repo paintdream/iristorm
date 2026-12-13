@@ -27,6 +27,8 @@ template <bool strand>
 static void accumulate();
 template <bool strand>
 static void main_thread_worker();
+template <bool strand>
+static void review_regressions();
 
 template <bool strand>
 static void run_tests() {
@@ -41,6 +43,7 @@ static void run_tests() {
 	graph_dispatch<strand>();
 	accumulate<strand>();
 	main_thread_worker<strand>();
+	review_regressions<strand>();
 }
 
 int main(void) {
@@ -880,5 +883,256 @@ void main_thread_worker() {
 
 		worker.terminate();
 		worker.join();
+	}
+}
+
+template <bool strand>
+void review_regressions() {
+	printf("[[ demo for iris dispatcher : review_regressions (strand=%d) ]]\n", int(strand));
+
+	// 1. iris_queue_list_t: operator+, pop(short), 3-node empty(), begin() after draining node
+	{
+		iris_queue_list_t<int> ql;
+		static constexpr int total_items = 600;
+		for (int i = 0; i < total_items; i++) {
+			ql.push(i);
+		}
+		auto it = ql.begin();
+		for (int i = 0; i < total_items; i += 37) {
+			IRIS_ASSERT(*(it + i) == i);
+		}
+		// Drain past first node cleanly, verify begin() and operator+
+		for (int i = 0; i < 300; i++) {
+			IRIS_ASSERT(ql.top() == i);
+			ql.pop();
+		}
+		IRIS_ASSERT(!ql.empty());
+		IRIS_ASSERT(*ql.begin() == 300);
+		IRIS_ASSERT(*(ql.begin() + 299) == 599);
+
+		// pop(from, to) asking for more than available must terminate cleanly
+		int buf[400] = { 0 };
+		int* end = ql.pop(buf, buf + 400);
+		size_t got = static_cast<size_t>(end - buf);
+		IRIS_ASSERT(got == 300);
+		for (int i = 0; i < 300; i++) {
+			IRIS_ASSERT(buf[i] == 300 + i);
+		}
+		IRIS_ASSERT(ql.empty());
+	}
+
+	// 2. iris_queue_t: post-increment, aligned allocate/deallocate, move-assign full queue, non-pow2 wrap
+	{
+		iris_queue_t<int> q;
+		q.push(10);
+		q.push(20);
+		auto it = q.begin();
+		auto prev = it++;
+		IRIS_ASSERT(*prev == 10 && *it == 20);
+
+		iris_queue_t<uint8_t> byte_q;
+		byte_q.push(1); // misalign push_index to 1
+		uint8_t* p = byte_q.allocate(8, 16);
+		IRIS_ASSERT(p != nullptr && (reinterpret_cast<uintptr_t>(p) % 16) == 0);
+		for (uint8_t i = 0; i < 8; i++) { p[i] = i + 1; }
+		byte_q.pop(); // pop initial byte
+		byte_q.deallocate(8, 16);
+		IRIS_ASSERT(byte_q.empty());
+
+		// Move-assign full queue preserves push_shadow/pop_shadow
+		iris_queue_t<int> q1, q2;
+		static constexpr size_t cap = iris_queue_t<int>::element_count;
+		for (size_t i = 0; i < cap; i++) { IRIS_ASSERT(q1.push(static_cast<int>(i + 100)) != nullptr); }
+		IRIS_ASSERT(q1.full());
+		q2 = std::move(q1);
+		IRIS_ASSERT(q2.full() && q2.size() == cap);
+		IRIS_ASSERT(q2.top() == 100);
+		q2.pop();
+		IRIS_ASSERT(!q2.full() && q2.push(static_cast<int>(cap + 100)) != nullptr);
+		IRIS_ASSERT(q2.size() == cap);
+
+		// Non-power-of-two capacity wraparound (1024 / 12 = 85 elements)
+		struct non_pow2_tag { int v[3]; }; // 12 bytes -> 1024 / 12 = 85 (non-power-of-two)
+		iris_queue_t<non_pow2_tag> npq;
+		static_assert(!iris_queue_t<non_pow2_tag>::element_count_pow_two, "Expected non-power-of-two queue");
+		for (int round = 0; round < 50; round++) {
+			for (int i = 0; i < 37; i++) {
+				non_pow2_tag val = { { round * 100 + i, i, round } };
+				IRIS_ASSERT(npq.push(val) != nullptr);
+			}
+			for (int i = 0; i < 37; i++) {
+				IRIS_ASSERT(npq.top().v[0] == round * 100 + i);
+				npq.pop();
+			}
+		}
+		IRIS_ASSERT(npq.empty());
+	}
+
+	// 3. iris_allocator_t::allocate_unsafe + iris_shared_object_allocator_t
+	{
+		iris_allocator_t<sizeof(int), 256> alloc;
+		std::vector<int*> ptrs;
+		for (int i = 0; i < 80; i++) {
+			int* p = reinterpret_cast<int*>(alloc.allocate_unsafe());
+			IRIS_ASSERT(p != nullptr);
+			*p = i;
+			ptrs.push_back(p);
+		}
+		for (size_t i = 0; i < ptrs.size(); i++) {
+			IRIS_ASSERT(*ptrs[i] == static_cast<int>(i));
+			alloc.deallocate_unsafe(ptrs[i]);
+		}
+
+		iris_allocator_t<sizeof(int), default_block_size> shared_backing;
+		iris_shared_object_allocator_t<int> shared_alloc(shared_backing);
+		int* sp = shared_alloc.allocate(1);
+		*sp = 99;
+		IRIS_ASSERT(*sp == 99);
+		shared_alloc.deallocate(sp, 1);
+	}
+
+	// 4. iris_queue_frame_t empty frame acquire resets barrier cleanly
+	{
+		iris_queue_list_t<int> backing;
+		iris_queue_frame_t<iris_queue_list_t<int>> qf(backing);
+		qf.push(1);
+		qf.push(2);
+		qf.release(); // frame 1: [1, 2]
+		qf.release(); // frame 2: empty
+		qf.push(3);
+		qf.release(); // frame 3: [3]
+
+		IRIS_ASSERT(qf.acquire());
+		int sum = 0;
+		for (auto it = qf.begin(); it != qf.end(); ++it) { sum += *it; }
+		IRIS_ASSERT(sum == 3);
+
+		IRIS_ASSERT(qf.acquire()); // empty frame
+		IRIS_ASSERT(qf.begin() == qf.end());
+
+		IRIS_ASSERT(qf.acquire());
+		sum = 0;
+		for (auto it = qf.begin(); it != qf.end(); ++it) { sum += *it; }
+		IRIS_ASSERT(sum == 3);
+
+		IRIS_ASSERT(!qf.acquire());
+	}
+
+	// 5. iris_warp_t move ctor (chain_storage_t) + queue_routine_parallel + lvalue/non-trivial task + sync defer/dispatch
+	{
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+
+		// Move warp with pending task (single-threaded poll so w1 remains valid while worker drains)
+		{
+			iris_async_worker_t<> move_worker(0);
+			size_t slot = move_worker.append(std::thread());
+			move_worker.make_current(slot);
+			int moved_ran = 0;
+			warp_t w1(move_worker);
+			w1.suspend();
+			w1.queue_routine_post([&moved_ran]() { moved_ran++; });
+			warp_t w2(std::move(w1));
+			w2.resume();
+			while (w2.poll()) {}
+			IRIS_ASSERT(moved_ran == 1);
+			move_worker.make_current(~size_t(0));
+		}
+
+		iris_async_worker_t<> worker(4);
+		worker.start();
+
+		// queue_routine_parallel_post under suspend/resume (no deadlock)
+		{
+			warp_t w(worker);
+			std::atomic<int> par_done(0);
+			w.suspend();
+			for (int i = 0; i < 16; i++) {
+				w.queue_routine_parallel_post([&par_done]() {
+					par_done.fetch_add(1, std::memory_order_release);
+				});
+			}
+			w.resume();
+			while (par_done.load(std::memory_order_acquire) != 16) {
+				std::this_thread::yield();
+			}
+		}
+
+		// lvalue small callable + non-trivial capture (std::string)
+		{
+			std::atomic<int> cap_done(0);
+			auto small_fn = [&cap_done]() { cap_done.fetch_add(1, std::memory_order_release); };
+			worker.queue(small_fn); // lvalue
+
+			std::string payload(128, 'x');
+			worker.queue([&cap_done, payload]() {
+				if (payload.size() == 128 && payload[0] == 'x') {
+					cap_done.fetch_add(1, std::memory_order_release);
+				}
+			});
+
+			while (cap_done.load(std::memory_order_acquire) != 2) {
+				std::this_thread::yield();
+			}
+		}
+
+		// iris_dispatcher_t::execute + synchronous defer/dispatch inside callback (no UAF)
+		{
+			struct sync_disp_t : iris_dispatcher_t<warp_t, sync_disp_t> {
+				sync_disp_t(iris_async_worker_t<>& w, std::atomic<int>& done) : iris_dispatcher_t<warp_t, sync_disp_t>(w), all_done(done) {}
+				void dispatcher_complete() { all_done.store(1, std::memory_order_release); }
+				using routine_handle_t = iris_dispatcher_t<warp_t, sync_disp_t>::routine_handle_t;
+				void dispatcher_enter_execute(const routine_handle_t&) {}
+				void dispatcher_leave_execute(const routine_handle_t&) {}
+				std::atomic<int>& all_done;
+			};
+
+			std::atomic<int> all_done(0);
+			std::atomic<int> ran(0);
+			sync_disp_t disp(worker, all_done);
+			warp_t w(worker);
+
+			auto r = disp.allocate(&w, [&disp, &ran](const typename sync_disp_t::routine_handle_t& h) {
+				auto d = disp.defer(h);
+				ran.fetch_add(1, std::memory_order_release);
+				disp.dispatch(std::move(d)); // synchronous dispatch while execute() is still on stack
+			});
+			disp.dispatch(std::move(r));
+
+			while (all_done.load(std::memory_order_acquire) == 0) {
+				std::this_thread::yield();
+			}
+			IRIS_ASSERT(ran.load(std::memory_order_acquire) == 1);
+		}
+
+		worker.terminate();
+		worker.join();
+	}
+
+	// 6. poll_one(priority, delay) with 0 internal threads wakes immediately on external post
+	{
+		iris_async_worker_t<> worker(0);
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		std::atomic<bool> executed(false);
+		std::thread poster([&worker, &executed]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			worker.queue([&executed]() {
+				executed.store(true, std::memory_order_release);
+			}, 0);
+		});
+
+		auto t0 = std::chrono::steady_clock::now();
+		bool ran = worker.poll_one(0, std::chrono::milliseconds(2000));
+		auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		poster.join();
+
+		IRIS_ASSERT(ran && executed.load(std::memory_order_acquire));
+		IRIS_ASSERT(elapsed_ms < 1000); // woke promptly, did not sleep through 2000ms timeout
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
 	}
 }
