@@ -574,6 +574,75 @@ int main(void) {
 
 		IRIS_ASSERT(counters.live == 0);
 	}
+
+	// P0/P1 regressions: iterate_batch stepping, entity allocator fence, insert exception rollback
+	{
+		struct batch_comp_t { int id; };
+		using batch_sys_t = iris_system_t<entity_t, iris_default_block_allocator_t, std::allocator, batch_comp_t>;
+		batch_sys_t sys;
+		for (entity_t i = 1; i <= 100; i++) {
+			sys.insert(i, batch_comp_t{ static_cast<int>(i) });
+		}
+
+		std::vector<int> seen;
+		using comp_iter_t = decltype(sys.component<batch_comp_t>().begin());
+		sys.iterate_batch<batch_comp_t>(7, [&seen](size_t count, comp_iter_t it) {
+			for (size_t i = 0; i < count; i++, ++it) {
+				seen.push_back(it->id);
+			}
+			return true;
+		});
+		IRIS_ASSERT(seen.size() == 100);
+		for (size_t i = 0; i < 100; i++) {
+			IRIS_ASSERT(seen[i] == static_cast<int>(i + 1));
+		}
+
+		// Entity allocator with read-write fence
+		iris_entity_allocator_t<entity_t> ea;
+		entity_t e1 = ea.allocate();
+		entity_t e2 = ea.allocate();
+		IRIS_ASSERT(e1 != e2);
+		ea.free(e1);
+		entity_t e3 = ea.allocate();
+		IRIS_ASSERT(e3 == e1);
+		ea.reset();
+		IRIS_ASSERT(ea.allocate() == 0);
+
+		// Insert exception rollback keeps all component pools consistent
+		struct throwing_comp_t {
+			bool should_throw;
+			throwing_comp_t(bool t = false) : should_throw(t) {}
+			throwing_comp_t(const throwing_comp_t& rhs) : should_throw(rhs.should_throw) {
+				if (should_throw) {
+					throw std::runtime_error("boom");
+				}
+			}
+			throwing_comp_t(throwing_comp_t&& rhs) : should_throw(rhs.should_throw) {
+				if (should_throw) {
+					throw std::runtime_error("boom");
+				}
+			}
+			throwing_comp_t& operator = (const throwing_comp_t&) = default;
+			throwing_comp_t& operator = (throwing_comp_t&&) = default;
+		};
+
+		iris_system_t<entity_t, iris_default_block_allocator_t, std::allocator, batch_comp_t, throwing_comp_t> rollback_sys;
+		rollback_sys.insert(1, batch_comp_t{ 10 }, throwing_comp_t(false));
+		bool threw = false;
+		try {
+			rollback_sys.insert(2, batch_comp_t{ 20 }, throwing_comp_t(true));
+		} catch (const std::runtime_error&) {
+			threw = true;
+		}
+		IRIS_ASSERT(threw);
+		IRIS_ASSERT(rollback_sys.size() == 1);
+		IRIS_ASSERT(!rollback_sys.valid(2));
+		IRIS_ASSERT(rollback_sys.component<batch_comp_t>().size() == 1);
+		IRIS_ASSERT(rollback_sys.component<throwing_comp_t>().size() == 1);
+		rollback_sys.insert(2, batch_comp_t{ 21 }, throwing_comp_t(false));
+		IRIS_ASSERT(rollback_sys.size() == 2);
+		IRIS_ASSERT(rollback_sys.valid(2));
+	}
 	return 0;
 }
 

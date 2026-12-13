@@ -31,7 +31,7 @@ SOFTWARE.
 #include "iris_common.h"
 
 namespace iris {
-	namespace {
+	namespace impl {
 		// find type index for given type
 		// https://stackoverflow.com/questions/26169198/how-to-get-the-index-of-a-type-in-a-variadic-type-pack
 		template <typename target_t, typename... types_t>
@@ -63,14 +63,14 @@ namespace iris {
 		}
 
 		template <typename... type_t>
-		struct placeholder {};
+		struct system_placeholder {};
 
 		template <typename... iterators_t>
-		void dummy(iterators_t&&...) {}
+		void system_dummy(iterators_t&&...) {}
 
 		template <typename iterators_t, size_t... i>
-		void step_iterators(iterators_t& iterators, size_t count) {
-			dummy(std::get<i>(iterators) += static_cast<ptrdiff_t>(count)...);
+		static void step_iterators(iterators_t& iterators, size_t count, iris_sequence<i...>) {
+			system_dummy((std::get<i>(iterators) += static_cast<ptrdiff_t>(count))...);
 		}
 
 		template <typename iterators_t, typename operation_t, size_t... i>
@@ -134,20 +134,20 @@ namespace iris {
 	template <typename entity_t, template <typename...> class allocator_t, template <typename...> class vector_allocator_t = std::allocator, typename... components_t>
 	struct iris_system_t : protected enable_read_write_fence_t<> {
 		template <typename target_t>
-		struct fetch_index : fetch_index_impl<target_t, components_t...> {};
+		struct fetch_index : impl::fetch_index_impl<target_t, components_t...> {};
 		static constexpr size_t block_size = allocator_t<entity_t>::block_size;
 		using index_t = entity_t; // just for alignment
 		using components_tuple_t = std::tuple<entity_t, components_t...>;
 
 		iris_system_t() {
 			// check if there are duplicated types
-			static_assert(check_duplicated_components<entity_t, components_t...>(), "duplicated entity/component detected!");
+			static_assert(impl::check_duplicated_components<entity_t, components_t...>(), "duplicated entity/component detected!");
 		}
 
 		iris_system_t(const allocator_t<entity_t>& allocator, const vector_allocator_t<entity_t>& vector_allocator)
 			: components(allocator_t<components_t>(allocator)...), entity_components(vector_allocator), entities(allocator) {
 			// check if there are duplicated types
-			static_assert(check_duplicated_components<entity_t, components_t...>(), "duplicated entity/component detected!");
+			static_assert(impl::check_duplicated_components<entity_t, components_t...>(), "duplicated entity/component detected!");
 		}
 
 		// entity-based component insertion
@@ -168,6 +168,7 @@ namespace iris {
 		// returns true if the existing entity was replaced, or false if new entity was created
 		template <typename... elements_t>
 		bool insert(entity_t entity, elements_t&&... t) {
+			static_assert(sizeof...(elements_t) == sizeof...(components_t), "iris_system_t::insert() -> component count mismatch!");
 			auto guard = write_fence();
 
 			auto iterator = iris_binary_find(entity_components.begin(), entity_components.end(), entity);
@@ -186,26 +187,34 @@ namespace iris {
 			// below can reallocate the vector and invalidate `iterator`.
 			const bool reuse_tombstone = iterator != entity_components.end();
 
-			if (entity_components.capacity() <= entity_components.size() + 1) {
-				entity_components.reserve(entity_components.size() * 3 / 2);
+			if (!reuse_tombstone && entity_components.capacity() <= entity_components.size()) {
+				const size_t next_cap = std::max<size_t>(entity_components.size() * 3 / 2, entity_components.size() + 1);
+				entity_components.reserve(next_cap);
 			}
 
-			emplace_components<sizeof...(components_t)>(std::forward<elements_t>(t)...);
+			size_t pushed_count = 0;
+			try {
+				emplace_components<sizeof...(components_t)>(pushed_count, std::forward<elements_t>(t)...);
 
-			// The new component lives at the just-pushed slot
-			// (entities.end_index() before entities.push()).
-			const index_t new_index = iris_verify_cast<index_t>(entities.end_index());
-			if (reuse_tombstone) {
-				// Re-locate the entry after the reserve (the old iterator may
-				// be dangling) and point it at the new slot.
-				auto it = iris_binary_find(entity_components.begin(), entity_components.end(), entity);
-				IRIS_ASSERT(it != entity_components.end());
-				it->second = new_index;
-			} else {
-				iris_binary_insert(entity_components, iris_make_key_value(entity, new_index));
+				// The new component lives at the just-pushed slot
+				// (entities.end_index() before entities.push()).
+				const index_t new_index = iris_verify_cast<index_t>(entities.end_index());
+				IRIS_ASSERT(new_index != ~(index_t)0);
+				entities.push(entity);
+				if (reuse_tombstone) {
+					// Re-locate the entry after the reserve (the old iterator may
+					// be dangling) and point it at the new slot.
+					auto it = iris_binary_find(entity_components.begin(), entity_components.end(), entity);
+					IRIS_ASSERT(it != entity_components.end());
+					it->second = new_index;
+				} else {
+					iris_binary_insert(entity_components, iris_make_key_value(entity, new_index));
+				}
+			} catch (...) {
+				rollback_pushed_components<0>(pushed_count);
+				throw;
 			}
 
-			entities.push(entity);
 			return false;
 		}
 
@@ -252,6 +261,7 @@ namespace iris {
 
 		template <typename... for_components_t, typename iterator_t, typename operation_t>
 		size_t filter(iterator_t begin, iterator_t end, operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_system_t::filter() -> must specify at least one component!");
 			auto guard = read_fence();
 
 			auto ip = entity_components.begin();
@@ -264,9 +274,9 @@ namespace iris {
 				const entity_t e = *p;
 				IRIS_ASSERT(p == begin || !(e < prev));
 				prev = e;
-				ip = advance_entity_cursor(ip, ec_end, e);
+				ip = impl::advance_entity_cursor(ip, ec_end, e);
 				if (ip != ec_end && ip->first == e && ip->second != ~(index_t)0) {
-					invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
+					impl::invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
 					++matched;
 				}
 			}
@@ -293,9 +303,14 @@ namespace iris {
 			auto guard = write_fence();
 
 			auto ip = entity_components.begin();
-			while (begin < end && !entities.empty()) {
+			bool has_prev = false;
+			entity_t prev{};
+			while (begin != end && !entities.empty()) {
 				entity_t top_entity = entities.top();
 				entity_t entity = *begin;
+				IRIS_ASSERT(!has_prev || !(entity < prev));
+				prev = entity;
+				has_prev = true;
 
 				if (entity != top_entity) {
 					// swap the top element (component_t, entity_t) with removed one
@@ -321,7 +336,7 @@ namespace iris {
 					index_t index = ip->second;
 					it->second = index; // reuse space!
 					ip->second = ~(index_t)0;
-					move_components(index, placeholder<components_t...>());
+					move_components(index, impl::system_placeholder<components_t...>());
 
 					entities.get(index) = top_entity; // update recorded entity list
 				} else {
@@ -333,7 +348,7 @@ namespace iris {
 					ip->second = ~(index_t)0;
 				}
 
-				pop_components(placeholder<components_t...>());
+				pop_components(impl::system_placeholder<components_t...>());
 				entities.pop();
 				++begin;
 			}
@@ -343,7 +358,7 @@ namespace iris {
 
 		void clear() {
 			auto guard = write_fence();
-			clear_components(placeholder<components_t...>());
+			clear_components(impl::system_placeholder<components_t...>());
 			entities.clear();
 			entity_components.clear();
 		}
@@ -351,6 +366,7 @@ namespace iris {
 		// iterate components
 		template <typename... for_components_t, typename operation_t>
 		void iterate(operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_system_t::iterate() -> must specify at least one component!");
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 
 			auto guard = read_fence();
@@ -358,26 +374,25 @@ namespace iris {
 			const auto iterators_end = std::make_tuple(component<for_components_t>().end()...);
 
 			while (std::get<0>(iterators_begin) != std::get<0>(iterators_end)) {
-				do_operation(iterators_begin, op, iris_make_sequence<std::tuple_size<decltype(iterators_begin)>::value>());
-				step_iterators(iterators_begin, 1);
+				impl::do_operation(iterators_begin, op, iris_make_sequence<sizeof...(for_components_t)>());
 			}
 		}
 
 		template <typename... for_components_t, typename operation_t>
 		void iterate_batch(size_t batch_count, operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_system_t::iterate_batch() -> must specify at least one component!");
+			IRIS_ASSERT(batch_count > 0);
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 
 			auto guard = read_fence();
 			auto iterators_begin = std::make_tuple(component<for_components_t>().begin()...);
 			const auto iterators_end = std::make_tuple(component<for_components_t>().end()...);
 
-			size_t counter = 0;
-			auto iterators_current = iterators_begin;
 			size_t total = iris_verify_cast<size_t>(std::get<0>(iterators_end) - std::get<0>(iterators_begin));
-			for (size_t i = 0; i < total; i += batch_count) {
-				size_t count = std::min(i + batch_count, total) - i;
-				do_operation_batch(iterators_begin, op, iris_make_sequence<std::tuple_size<decltype(iterators_begin)>::value>(), count);
-				step_iterators(iterators_begin, count);
+			for (size_t offset = 0; offset < total; offset += batch_count) {
+				size_t count = std::min(offset + batch_count, total) - offset;
+				impl::do_operation_batch(iterators_begin, op, iris_make_sequence<sizeof...(for_components_t)>(), count);
+				impl::step_iterators(iterators_begin, count, iris_make_sequence<sizeof...(for_components_t)>());
 			}
 		}
 
@@ -417,16 +432,32 @@ namespace iris {
 
 	protected:
 		template <size_t i>
-		void emplace_components() {}
+		void emplace_components(size_t&) {
+			static_assert(i == 0, "component count mismatch!");
+		}
 
 		template <size_t i, typename first_t, typename... elements_t>
-		void emplace_components(first_t&& first, elements_t&&... remaining) {
+		void emplace_components(size_t& pushed_count, first_t&& first, elements_t&&... remaining) {
 			std::get<sizeof...(components_t) - i>(components).push(std::forward<first_t>(first));
-			emplace_components<i - 1>(std::forward<elements_t>(remaining)...);
+			++pushed_count;
+			emplace_components<i - 1>(pushed_count, std::forward<elements_t>(remaining)...);
+		}
+
+		template <size_t idx>
+		typename std::enable_if<idx == sizeof...(components_t)>::type rollback_pushed_components(size_t) noexcept {}
+
+		template <size_t idx>
+		typename std::enable_if<idx < sizeof...(components_t)>::type rollback_pushed_components(size_t pushed_count) noexcept {
+			if (idx < pushed_count) {
+				std::get<idx>(components).pop();
+				rollback_pushed_components<idx + 1>(pushed_count);
+			}
 		}
 
 		template <size_t i>
-		void replace_components(index_t id) {}
+		void replace_components(index_t) {
+			static_assert(i == 0, "component count mismatch!");
+		}
 
 		template <size_t i, typename first_t, typename... elements_t>
 		void replace_components(index_t id, first_t&& first, elements_t&&... remaining) {
@@ -435,31 +466,31 @@ namespace iris {
 		}
 
 		template <typename first_t, typename... elements_t>
-		void move_components(index_t index, placeholder<first_t, elements_t...>) noexcept {
+		void move_components(index_t index, impl::system_placeholder<first_t, elements_t...>) {
 			auto& comp = std::get<sizeof...(elements_t)>(components);
 			auto& top = comp.top();
 			comp.get(index) = std::move(top);
 
-			move_components(index, placeholder<elements_t...>());
+			move_components(index, impl::system_placeholder<elements_t...>());
 		}
 
-		void move_components(index_t& index, placeholder<>) noexcept {}
+		void move_components(index_t, impl::system_placeholder<>) noexcept {}
 
 		template <typename first_t, typename... elements_t>
-		void pop_components(placeholder<first_t, elements_t...>) noexcept {
+		void pop_components(impl::system_placeholder<first_t, elements_t...>) noexcept {
 			std::get<sizeof...(elements_t)>(components).pop();
-			pop_components(placeholder<elements_t...>());
+			pop_components(impl::system_placeholder<elements_t...>());
 		}
 
-		void pop_components(placeholder<>) noexcept {}
+		void pop_components(impl::system_placeholder<>) noexcept {}
 
 		template <typename first_t, typename... elements_t>
-		void clear_components(placeholder<first_t, elements_t...>) noexcept {
+		void clear_components(impl::system_placeholder<first_t, elements_t...>) noexcept {
 			std::get<sizeof...(elements_t)>(components).clear();
-			clear_components(placeholder<elements_t...>());
+			clear_components(impl::system_placeholder<elements_t...>());
 		}
 
-		void clear_components(placeholder<>) noexcept {}
+		void clear_components(impl::system_placeholder<>) noexcept {}
 
 	protected:
 		std::tuple<iris_queue_quick_list_t<components_t, allocator_t>...> components;
@@ -468,7 +499,7 @@ namespace iris {
 	};
 
 	template <typename entity_t, template <typename...> class allocator_t = iris_default_block_allocator_t>
-	struct iris_entity_allocator_t : protected enable_in_out_fence_t<> {
+	struct iris_entity_allocator_t : protected enable_read_write_fence_t<> {
 		iris_entity_allocator_t() = default;
 		// Route the free-entity list's storage through `allocator` (e.g. a
 		// snapshot region): the list's node blocks AND its bookkeeping then
@@ -477,24 +508,24 @@ namespace iris {
 			: free_entities(allocator) {}
 
 		entity_t allocate() noexcept(noexcept(std::declval<iris_entity_allocator_t>().free_entities.pop())) {
-			auto guard = in_fence();
+			auto guard = write_fence();
 			if (!free_entities.empty()) {
 				entity_t entity = free_entities.top();
 				free_entities.pop();
 				return entity;
 			} else {
+				IRIS_ASSERT(max_allocated_entity != ~static_cast<entity_t>(0));
 				return max_allocated_entity++;
 			}
 		}
 
 		void free(entity_t entity) noexcept(noexcept(std::declval<iris_entity_allocator_t>().free_entities.push(entity_t()))) {
-			auto guard = out_fence();
+			auto guard = write_fence();
 			free_entities.push(entity);
 		}
 
 		void reset() noexcept(noexcept(std::declval<iris_entity_allocator_t>().free_entities.reset(0))) {
-			auto in_guard = in_fence();
-			auto out_guard = out_fence();
+			auto guard = write_fence();
 
 			free_entities.reset(0);
 			max_allocated_entity = 0;
@@ -537,6 +568,9 @@ namespace iris {
 		template <typename system_t>
 		void attach(system_t& sys) {
 			auto guard = write_fence();
+			for (size_t i = 0; i < system_infos.size(); i++) {
+				IRIS_ASSERT(system_infos[i].address != &sys);
+			}
 			system_info_t info;
 			info.address = &sys;
 			info.remove = &remove_handler<system_t>;
@@ -594,6 +628,7 @@ namespace iris {
 
 		template <typename... for_components_t, typename operation_t>
 		void iterate(operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_systems_t::iterate() -> must specify at least one component!");
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 			auto guard = read_fence();
 
@@ -604,8 +639,7 @@ namespace iris {
 
 				if (match_iterators<decltype(iterators_begin), 0, for_components_t...>(iterators_begin, iterators_end, system_info)) {
 					while (std::get<0>(iterators_begin) != std::get<0>(iterators_end)) {
-						do_operation(iterators_begin, op, iris_make_sequence<std::tuple_size<decltype(iterators_begin)>::value>());
-						step_iterators(iterators_begin, 1);
+						impl::do_operation(iterators_begin, op, iris_make_sequence<sizeof...(for_components_t)>());
 					}
 				}
 			}
@@ -613,6 +647,8 @@ namespace iris {
 
 		template <typename... for_components_t, typename operation_t>
 		void iterate_batch(size_t batch_count, operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_systems_t::iterate_batch() -> must specify at least one component!");
+			IRIS_ASSERT(batch_count > 0);
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 			auto guard = read_fence();
 			for (size_t i = 0; i < system_infos.size(); i++) {
@@ -622,10 +658,10 @@ namespace iris {
 
 				if (match_iterators<decltype(iterators_begin), 0, for_components_t...>(iterators_begin, iterators_end, system_info)) {
 					size_t total = iris_verify_cast<size_t>(std::get<0>(iterators_end) - std::get<0>(iterators_begin));
-					for (size_t i = 0; i < total; i += batch_count) {
-						size_t count = std::min(i + batch_count, total) - i;
-						do_operation_batch(iterators_begin, op, iris_make_sequence<std::tuple_size<decltype(iterators_begin)>::value>(), count);
-						step_iterators(iterators_begin, count);
+					for (size_t offset = 0; offset < total; offset += batch_count) {
+						size_t count = std::min(offset + batch_count, total) - offset;
+						impl::do_operation_batch(iterators_begin, op, iris_make_sequence<sizeof...(for_components_t)>(), count);
+						impl::step_iterators(iterators_begin, count, iris_make_sequence<sizeof...(for_components_t)>());
 					}
 				}
 			}
@@ -639,6 +675,7 @@ namespace iris {
 
 		template <typename... for_components_t, typename iterator_t, typename operation_t>
 		size_t filter(iterator_t begin, iterator_t end, operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_systems_t::filter() -> must specify at least one component!");
 			auto guard = read_fence();
 			size_t matched = 0;
 
@@ -656,9 +693,9 @@ namespace iris {
 						const entity_t e = *p;
 						IRIS_ASSERT(p == begin || !(e < prev));
 						prev = e;
-						ip = advance_entity_cursor(ip, ec_end, e);
+						ip = impl::advance_entity_cursor(ip, ec_end, e);
 						if (ip != ec_end && ip->first == e && ip->second != ~(index_t)0) {
-							invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
+							impl::invoke_pools(pos, pools, ip->second, op, iris_make_sequence<sizeof...(for_components_t)>());
 							++matched;
 						}
 					}
@@ -670,6 +707,7 @@ namespace iris {
 
 		template <typename... for_components_t, typename iterator_t, typename operation_t>
 		size_t filter_joined(iterator_t begin, iterator_t end, operation_t&& op) {
+			static_assert(sizeof...(for_components_t) > 0, "iris_systems_t::filter_joined() -> must specify at least one component!");
 			auto guard = read_fence();
 			std::tuple<iris_queue_quick_list_t<for_components_t, allocator_t>*...> pools;
 
@@ -704,7 +742,7 @@ namespace iris {
 				bool all_found = true;
 				for (size_t j = 0; j < sizeof...(for_components_t); j++) {
 					const auto ec_end = entity_components[j]->end();
-					auto ip = advance_entity_cursor(ips[j], ec_end, e);
+					auto ip = impl::advance_entity_cursor(ips[j], ec_end, e);
 					ips[j] = ip;
 					if (ip == ec_end || ip->first != e || ip->second == ~(index_t)0) {
 						all_found = false;
@@ -714,7 +752,7 @@ namespace iris {
 				}
 
 				if (all_found) {
-					invoke_pools_indexed(pos, pools, indices, op, iris_make_sequence<sizeof...(for_components_t)>());
+					impl::invoke_pools_indexed(pos, pools, indices, op, iris_make_sequence<sizeof...(for_components_t)>());
 					++matched;
 				}
 			}
