@@ -163,27 +163,49 @@ namespace iris {
 		}
 
 #if IRIS_DEBUG
-		iris_write_fence_t(std::atomic<atomic_t>& var, std::thread::id& id) noexcept : variable(var), thread_id(id) {
-			acquire(variable, thread_id);
+		iris_write_fence_t(std::atomic<atomic_t>& var, std::thread::id& id) noexcept : variable(&var), thread_id(&id) {
+			acquire(*variable, *thread_id);
 		}
 
+		iris_write_fence_t(const iris_write_fence_t&) = delete;
+		iris_write_fence_t& operator = (const iris_write_fence_t&) = delete;
+
+		iris_write_fence_t(iris_write_fence_t&& rhs) noexcept : variable(rhs.variable), thread_id(rhs.thread_id) {
+			rhs.variable = nullptr;
+			rhs.thread_id = nullptr;
+		}
+
+		iris_write_fence_t& operator = (iris_write_fence_t&&) = delete;
+
 		~iris_write_fence_t() noexcept {
-			release(variable, thread_id);
+			if (variable != nullptr) {
+				release(*variable, *thread_id);
+			}
 		}
 
 		static void acquire(std::atomic<atomic_t>& variable, std::thread::id& thread_id) noexcept {
-			IRIS_ASSERT(variable.exchange(~(atomic_t)0, std::memory_order_acquire) == 0);
+			const atomic_t prev = variable.exchange(~(atomic_t)0, std::memory_order_acquire);
+			IRIS_ASSERT(prev == 0);
+			(void)prev;
 			thread_id = std::this_thread::get_id();
 		}
 
 		static void release(std::atomic<atomic_t>& variable, std::thread::id& thread_id) noexcept {
 			thread_id = std::thread::id();
-			IRIS_ASSERT(variable.exchange(0, std::memory_order_release) == ~(atomic_t)0);
+			const atomic_t prev = variable.exchange(0, std::memory_order_release);
+			IRIS_ASSERT(prev == ~(atomic_t)0);
+			(void)prev;
 		}
 
 	private:
-		std::atomic<atomic_t>& variable;
-		std::thread::id& thread_id;
+		std::atomic<atomic_t>* variable;
+		std::thread::id* thread_id;
+#else
+		iris_write_fence_t() noexcept = default;
+		iris_write_fence_t(const iris_write_fence_t&) = delete;
+		iris_write_fence_t& operator = (const iris_write_fence_t&) = delete;
+		iris_write_fence_t(iris_write_fence_t&&) noexcept = default;
+		iris_write_fence_t& operator = (iris_write_fence_t&&) = delete;
 #endif
 	};
 
@@ -194,27 +216,53 @@ namespace iris {
 		}
 
 #if IRIS_DEBUG
-		iris_read_fence_t(std::atomic<atomic_t>& var, std::thread::id& id) noexcept : variable(var), thread_id(id) {
-			acquire(variable, thread_id);
+		iris_read_fence_t(std::atomic<atomic_t>& var, std::thread::id&) noexcept : variable(&var) {
+			acquire(*variable);
 		}
+
+		iris_read_fence_t(const iris_read_fence_t&) = delete;
+		iris_read_fence_t& operator = (const iris_read_fence_t&) = delete;
+
+		iris_read_fence_t(iris_read_fence_t&& rhs) noexcept : variable(rhs.variable) {
+			rhs.variable = nullptr;
+		}
+
+		iris_read_fence_t& operator = (iris_read_fence_t&&) = delete;
 
 		~iris_read_fence_t() noexcept {
-			release(variable, thread_id);
+			if (variable != nullptr) {
+				release(*variable);
+			}
 		}
 
-		static void acquire(std::atomic<atomic_t>& variable, std::thread::id& thread_id) noexcept {
-			IRIS_ASSERT(variable.fetch_add(1, std::memory_order_acquire) != ~(atomic_t)0);
-			thread_id = std::this_thread::get_id();
+		static void acquire(std::atomic<atomic_t>& variable, std::thread::id&) noexcept {
+			acquire(variable);
 		}
 
-		static void release(std::atomic<atomic_t>& variable, std::thread::id& thread_id) noexcept {
-			thread_id = std::thread::id();
-			IRIS_ASSERT(variable.fetch_sub(1, std::memory_order_release) != ~(atomic_t)0);
+		static void acquire(std::atomic<atomic_t>& variable) noexcept {
+			const atomic_t prev = variable.fetch_add(1, std::memory_order_acquire);
+			IRIS_ASSERT(prev != ~(atomic_t)0);
+			(void)prev;
+		}
+
+		static void release(std::atomic<atomic_t>& variable, std::thread::id&) noexcept {
+			release(variable);
+		}
+
+		static void release(std::atomic<atomic_t>& variable) noexcept {
+			const atomic_t prev = variable.fetch_sub(1, std::memory_order_release);
+			IRIS_ASSERT(prev != 0 && prev != ~(atomic_t)0);
+			(void)prev;
 		}
 
 	private:
-		std::atomic<atomic_t>& variable;
-		std::thread::id& thread_id;
+		std::atomic<atomic_t>* variable;
+#else
+		iris_read_fence_t() noexcept = default;
+		iris_read_fence_t(const iris_read_fence_t&) = delete;
+		iris_read_fence_t& operator = (const iris_read_fence_t&) = delete;
+		iris_read_fence_t(iris_read_fence_t&&) noexcept = default;
+		iris_read_fence_t& operator = (iris_read_fence_t&&) = delete;
 #endif
 	};
 
@@ -260,7 +308,7 @@ namespace iris {
 #endif
 	private:
 #if IRIS_DEBUG
-		mutable std::atomic<atomic_t> monitor = 0;
+		mutable std::atomic<atomic_t> monitor{ 0 };
 		mutable std::thread::id thread_id;
 #endif
 	};
@@ -309,8 +357,8 @@ namespace iris {
 
 	private:
 #if IRIS_DEBUG
-		mutable std::atomic<atomic_t> in_monitor = 0;
-		mutable std::atomic<atomic_t> out_monitor = 0;
+		mutable std::atomic<atomic_t> in_monitor{ 0 };
+		mutable std::atomic<atomic_t> out_monitor{ 0 };
 		mutable std::thread::id in_thread_id;
 		mutable std::thread::id out_thread_id;
 #endif
@@ -321,12 +369,25 @@ namespace iris {
 		void unlock() noexcept {}
 	};
 
+	namespace impl {
+		template <typename value_t>
+		inline typename std::enable_if<std::is_signed<value_t>::value, bool>::type iris_is_negative(value_t v) noexcept {
+			return v < static_cast<value_t>(0);
+		}
+
+		template <typename value_t>
+		inline typename std::enable_if<!std::is_signed<value_t>::value, bool>::type iris_is_negative(value_t) noexcept {
+			return false;
+		}
+	}
 
 	// check if casting from source_t to target_t is lossless
 	template <typename target_t, typename source_t>
 	target_t iris_verify_cast(source_t&& src) noexcept {
+		using src_val_t = typename std::remove_cv<typename std::remove_reference<source_t>::type>::type;
 		target_t ret = static_cast<target_t>(src);
-		IRIS_ASSERT(ret == src);
+		IRIS_ASSERT(static_cast<src_val_t>(ret) == src);
+		IRIS_ASSERT(impl::iris_is_negative(src) == impl::iris_is_negative(ret));
 		return ret;
 	}
 
@@ -374,8 +435,9 @@ namespace iris {
 		}
 
 		static size_t get_unique_hash() noexcept {
-			static const size_t sentinel = 0;
-			return (size_t)reinterpret_cast<const void*>(&sentinel);
+			// non-const sentinel prevents linker ICF (/OPT:ICF, --icf=all) from merging distinct instantiations
+			static char sentinel = 0;
+			return static_cast<size_t>(reinterpret_cast<uintptr_t>(&sentinel));
 		}
 	};
 
@@ -467,7 +529,7 @@ namespace iris {
 		}
 
 		bool operator < (const iris_key_value_t& rhs) const {
-			return base::first < rhs.first;
+			return std::less<key_t>()(base::first, rhs.first);
 		}
 	};
 
@@ -711,6 +773,9 @@ namespace iris {
 			// real allocation, release the critical.
 			block_t block;
 			block.address = reinterpret_cast<uint8_t*>(iris_alloc_aligned(alloc_size * total_count, alloc_size));
+			if (block.address == nullptr) {
+				return nullptr;
+			}
 			std::memset(block.bitmap, 0, sizeof(block.bitmap));
 			block.bitmap[0] = 1;
 
@@ -724,7 +789,13 @@ namespace iris {
 		}
 
 		void deallocate(void* p) {
+			if (p == nullptr) {
+				return;
+			}
+
 			void* t = nullptr;
+			const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+			bool found = false;
 
 			do {
 				std::lock_guard<std::mutex> guard(lock);
@@ -732,13 +803,16 @@ namespace iris {
 				// loop to find required one.
 				for (size_t i = 0; i < blocks.size(); i++) {
 					block_t& block = blocks[i];
-					if (p >= block.address && p < block.address + alloc_size * total_count) {
-						size_t index = (reinterpret_cast<uint8_t*>(p) - block.address) / alloc_size;
+					const uintptr_t base = reinterpret_cast<uintptr_t>(block.address);
+					if (addr >= base && addr < base + alloc_size * total_count) {
+						size_t index = static_cast<size_t>((addr - base) / alloc_size);
 						size_t page = index / (sizeof(size_t) * 8);
 						size_t offset = index & (sizeof(size_t) * 8 - 1);
 						IRIS_ASSERT(page < bitmap_count);
 						size_t& bitmap = block.bitmap[page];
+						IRIS_ASSERT((bitmap & (size_t(1) << offset)) != 0);
 						bitmap &= ~(size_t(1) << offset);
+						found = true;
 
 						if (bitmap == 0) {
 							size_t n;
@@ -757,6 +831,9 @@ namespace iris {
 					}
 				}
 			} while (false);
+
+			IRIS_ASSERT(found);
+			(void)found;
 
 			if (t != nullptr) {
 				// do free
@@ -782,6 +859,7 @@ namespace iris {
 	// k = element size, m = block size, r = max recycled block count, 0 for not limited, w = control block count
 	template <size_t k, size_t m = default_block_size, size_t r = 8, size_t s = default_page_size / m, size_t w = 8>
 	struct iris_allocator_t : protected enable_read_write_fence_t<> {
+		static_assert(m != 0 && (m & (m - 1)) == 0, "block_size m must be a power of 2");
 		static constexpr size_t block_size = m;
 		static constexpr size_t item_count = m / k;
 		static constexpr size_t bits = 8 * sizeof(size_t);
@@ -789,6 +867,12 @@ namespace iris {
 		static constexpr size_t mask = bits - 1;
 
 		struct control_block_t {
+			control_block_t(iris_allocator_t* alloc) noexcept : allocator(alloc), next(nullptr), ref_count(1), managed(0) {
+				for (size_t i = 0; i < bitmap_block_size; i++) {
+					bitmap[i].store(0, std::memory_order_relaxed);
+				}
+			}
+
 			iris_allocator_t* allocator;
 			control_block_t* next;
 			std::atomic<size_t> ref_count;
@@ -821,6 +905,7 @@ namespace iris {
 			for (size_t n = 0; n < sizeof(control_blocks) / sizeof(control_blocks[0]); n++) {
 				control_block_t* p = control_blocks[n].load(std::memory_order_acquire);
 				if (p != nullptr) {
+					p->~control_block_t();
 					allocator.deallocate(p);
 				}
 			}
@@ -828,6 +913,7 @@ namespace iris {
 			control_block_t* p = recycled_head.load(std::memory_order_acquire);
 			while (p != nullptr) {
 				control_block_t* t = p->next;
+				p->~control_block_t();
 				allocator.deallocate(p);
 				p = t;
 			}
@@ -841,7 +927,7 @@ namespace iris {
 				for (size_t n = 0; p == nullptr && n < sizeof(control_blocks) / sizeof(control_blocks[0]); n++) {
 					std::atomic<control_block_t*>& t = control_blocks[n];
 					p = t.load(std::memory_order_relaxed);
-					if (p == nullptr) {
+					if (p != nullptr) {
 						t.store(nullptr, std::memory_order_relaxed);
 					}
 				}
@@ -855,15 +941,15 @@ namespace iris {
 
 						p->next = nullptr;
 						IRIS_ASSERT(p->ref_count.load(std::memory_order_relaxed) >= 1);
-						recycle_count.store(recycle_count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+						recycle_count.store(recycle_count.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
 						IRIS_ASSERT(p->managed.load(std::memory_order_relaxed) == 1);
 						p->managed.store(0, std::memory_order_relaxed);
 					} else {
-						p = reinterpret_cast<control_block_t*>(get_root_allocator().allocate());
-						std::memset(p, 0, sizeof(control_block_t));
-						p->next = nullptr;
-						p->allocator = this;
-						p->ref_count.store(1, std::memory_order_relaxed); // newly allocated one, just set it to 1
+						void* raw = get_root_allocator().allocate();
+						if (raw == nullptr) {
+							return nullptr;
+						}
+						p = new (raw) control_block_t(this);
 					}
 				} else {
 					p->managed.store(0, std::memory_order_relaxed);
@@ -903,7 +989,7 @@ namespace iris {
 				for (size_t n = 0; p == nullptr && n < sizeof(control_blocks) / sizeof(control_blocks[0]); n++) {
 					std::atomic<control_block_t*>& t = control_blocks[n];
 					if (t.load(std::memory_order_acquire) != nullptr) {
-						p = t.exchange(nullptr, std::memory_order_relaxed);
+						p = t.exchange(nullptr, std::memory_order_acquire);
 					}
 				}
 
@@ -931,11 +1017,11 @@ namespace iris {
 						IRIS_ASSERT(p->managed.load(std::memory_order_acquire) == 1);
 						p->managed.store(0, std::memory_order_release);
 					} else {
-						p = reinterpret_cast<control_block_t*>(get_root_allocator().allocate());
-						std::memset(p, 0, sizeof(control_block_t));
-						p->next = nullptr;
-						p->allocator = this;
-						p->ref_count.store(1, std::memory_order_relaxed); // newly allocated one, just set it to 1
+						void* raw = get_root_allocator().allocate();
+						if (raw == nullptr) {
+							return nullptr;
+						}
+						p = new (raw) control_block_t(this);
 					}
 				} else {
 					p->managed.store(0, std::memory_order_release);
@@ -947,7 +1033,7 @@ namespace iris {
 					size_t mask = b.load(std::memory_order_acquire);
 					if (mask != ~size_t(0)) {
 						size_t bit = iris_get_alignment(mask + 1);
-						if (!(b.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+						if (!(b.fetch_or(bit, std::memory_order_acquire) & bit)) {
 							// get index of bitmap
 							size_t index = iris_verify_cast<size_t>(iris_get_trailing_zeros_general(bit)) + offset + n * 8 * sizeof(size_t);
 							if (index < item_count) {
@@ -976,7 +1062,7 @@ namespace iris {
 			auto guard = p->allocator->read_fence();
 
 			IRIS_ASSERT(p->allocator != nullptr);
-			p->bitmap[id / bits].fetch_and(~(size_t(1) << (id & mask)));
+			p->bitmap[id / bits].fetch_and(~(size_t(1) << (id & mask)), std::memory_order_release);
 			p->allocator->recycle_safe(p);
 		}
 
@@ -987,7 +1073,7 @@ namespace iris {
 			auto guard = p->allocator->write_fence();
 
 			IRIS_ASSERT(p->allocator != nullptr);
-			p->bitmap[id / bits].store(p->bitmap[id / bits].load(std::memory_order_relaxed) & ~(size_t(1) << (id & mask)));
+			p->bitmap[id / bits].store(p->bitmap[id / bits].load(std::memory_order_relaxed) & ~(size_t(1) << (id & mask)), std::memory_order_relaxed);
 			p->allocator->recycle_unsafe(p);
 		}
 
@@ -999,10 +1085,12 @@ namespace iris {
 		void try_free_safe(control_block_t* p) {
 			IRIS_ASSERT(p->ref_count.load(std::memory_order_acquire) != 0);
 			if (p->ref_count.fetch_sub(1, std::memory_order_release) == 1) {
+				std::atomic_thread_fence(std::memory_order_acquire);
 				for (size_t n = 0; n < sizeof(control_blocks) / sizeof(control_blocks[0]); n++) {
 					IRIS_ASSERT(control_blocks[n].load(std::memory_order_acquire) != p);
 				}
 
+				p->~control_block_t();
 				get_root_allocator().deallocate(p);
 			}
 		}
@@ -1016,6 +1104,7 @@ namespace iris {
 					IRIS_ASSERT(control_blocks[n].load(std::memory_order_relaxed) != p);
 				}
 
+				p->~control_block_t();
 				get_root_allocator().deallocate(p);
 			}
 		}
@@ -1024,7 +1113,7 @@ namespace iris {
 			IRIS_ASSERT(p->ref_count.load(std::memory_order_acquire) != 0);
 
 			// search for recycled
-			if (p->managed.load(std::memory_order_acquire) == 0 && recycle_count < r && p->managed.exchange(1, std::memory_order_acquire) == 0) {
+			if (p->managed.load(std::memory_order_acquire) == 0 && (r == 0 || recycle_count.load(std::memory_order_relaxed) < r) && p->managed.exchange(1, std::memory_order_acquire) == 0) {
 				for (size_t n = 0; n < sizeof(control_blocks) / sizeof(control_blocks[0]); n++) {
 					control_block_t* expected = nullptr;
 					if (control_blocks[n].compare_exchange_strong(expected, p, std::memory_order_release, std::memory_order_relaxed)) {
@@ -1048,11 +1137,10 @@ namespace iris {
 			IRIS_ASSERT(p->ref_count.load(std::memory_order_relaxed) != 0);
 
 			// search for recycled
-			if (p->managed.load(std::memory_order_relaxed) == 0 && recycle_count < r) {
+			if (p->managed.load(std::memory_order_relaxed) == 0 && (r == 0 || recycle_count.load(std::memory_order_relaxed) < r)) {
 				p->managed.store(1, std::memory_order_relaxed);
 
 				for (size_t n = 0; n < sizeof(control_blocks) / sizeof(control_blocks[0]); n++) {
-					control_block_t* expected = nullptr;
 					if (control_blocks[n].load(std::memory_order_relaxed) == nullptr) {
 						control_blocks[n].store(p, std::memory_order_relaxed);
 						return;
@@ -1127,7 +1215,7 @@ namespace iris {
 		using is_always_equal = std::false_type;
 
 		template <typename morph_t>
-		struct rebind { using other = iris_object_allocator_t<morph_t, block_size>; };
+		struct rebind { using other = iris_relaxed_object_allocator_t<morph_t, block_size>; };
 		using allocator_t = iris_allocator_t<sizeof(element_t), block_size>;
 
 		element_t* allocate(size_t n) {
@@ -1165,13 +1253,21 @@ namespace iris {
 
 		template <typename morph_t>
 		struct rebind { using other = iris_shared_object_allocator_t<morph_t, block_size>; };
-		using allocator_t = iris_allocator_t<sizeof(element_t)>;
+		using allocator_t = iris_allocator_t<sizeof(element_t), block_size>;
 
-		iris_shared_object_allocator_t(allocator_t& alloc) noexcept : allocator(alloc) {}
+		iris_shared_object_allocator_t(allocator_t& alloc) noexcept : allocator(&alloc) {}
+
+		bool operator == (const iris_shared_object_allocator_t& rhs) const noexcept {
+			return allocator == rhs.allocator;
+		}
+
+		bool operator != (const iris_shared_object_allocator_t& rhs) const noexcept {
+			return allocator != rhs.allocator;
+		}
 
 		element_t* allocate(size_t n) {
 			IRIS_ASSERT(n == 1);
-			return reinterpret_cast<element_t*>(allocator.allocate_safe());
+			return reinterpret_cast<element_t*>(allocator->allocate_safe());
 		}
 
 		template <typename... args_t>
@@ -1185,10 +1281,10 @@ namespace iris {
 
 		void deallocate(element_t* p, size_t n) {
 			IRIS_ASSERT(n == 1);
-			allocator.deallocate_unsafe(p);
+			allocator->deallocate_safe(p);
 		}
 
-		allocator_t& allocator;
+		allocator_t* allocator;
 	};
 
 	template <typename element_t, size_t _block_size = default_block_size>
@@ -1205,14 +1301,22 @@ namespace iris {
 		using is_always_equal = std::false_type;
 
 		template <typename morph_t>
-		struct rebind { using other = iris_shared_object_allocator_t<morph_t, block_size>; };
-		using allocator_t = iris_allocator_t<sizeof(element_t)>;
+		struct rebind { using other = iris_relaxed_shared_object_allocator_t<morph_t, block_size>; };
+		using allocator_t = iris_allocator_t<sizeof(element_t), block_size>;
 
-		iris_relaxed_shared_object_allocator_t(allocator_t& alloc) noexcept : allocator(alloc) {}
+		iris_relaxed_shared_object_allocator_t(allocator_t& alloc) noexcept : allocator(&alloc) {}
+
+		bool operator == (const iris_relaxed_shared_object_allocator_t& rhs) const noexcept {
+			return allocator == rhs.allocator;
+		}
+
+		bool operator != (const iris_relaxed_shared_object_allocator_t& rhs) const noexcept {
+			return allocator != rhs.allocator;
+		}
 
 		element_t* allocate(size_t n) {
 			IRIS_ASSERT(n == 1);
-			return reinterpret_cast<element_t*>(allocator.allocate_unsafe());
+			return reinterpret_cast<element_t*>(allocator->allocate_unsafe());
 		}
 
 		template <typename... args_t>
@@ -1226,10 +1330,10 @@ namespace iris {
 
 		void deallocate(element_t* p, size_t n) {
 			IRIS_ASSERT(n == 1);
-			allocator.deallocate_unsafe(p);
+			allocator->deallocate_unsafe(p);
 		}
 
-		allocator_t& allocator;
+		allocator_t* allocator;
 	};
 
 	template <typename element_t, size_t alloc_size = default_block_size, size_t page_size = default_page_size / default_block_size, template <typename...> class single_allocator_t = std::allocator>
@@ -1247,13 +1351,22 @@ namespace iris {
 		static constexpr size_t block_size = alloc_size;
 
 		template <typename morph_t>
-		struct rebind { using other = iris_block_allocator_t<morph_t, block_size, page_size>; };
+		struct rebind { using other = iris_block_allocator_t<morph_t, block_size, page_size, single_allocator_t>; };
 		using allocator_t = iris_root_allocator_t<block_size, page_size>;
 
 		iris_block_allocator_t() noexcept {}
 
 		template <typename value_t>
-		iris_block_allocator_t(const iris_block_allocator_t<value_t>&) noexcept {}
+		iris_block_allocator_t(const iris_block_allocator_t<value_t, alloc_size, page_size, single_allocator_t>& rhs) noexcept
+			: single_allocator_t<element_t>(static_cast<const single_allocator_t<value_t>&>(rhs)) {}
+
+		bool operator == (const iris_block_allocator_t& rhs) const noexcept {
+			return static_cast<const single_allocator_t<element_t>&>(*this) == static_cast<const single_allocator_t<element_t>&>(rhs);
+		}
+
+		bool operator != (const iris_block_allocator_t& rhs) const noexcept {
+			return !(*this == rhs);
+		}
 
 		element_t* allocate(size_t n) {
 			if (n == block_size / sizeof(element_t)) {
@@ -1312,6 +1425,30 @@ namespace iris {
 		template <typename element_t>
 		struct alignas(alignof(element_t)) element_slot_t {
 			uint8_t data[sizeof(element_t)];
+		};
+
+		template <typename value_t, bool enable_atomic>
+		struct atomic_or_plain_t {
+			value_t value;
+			explicit atomic_or_plain_t(value_t v = value_t()) noexcept : value(v) {}
+			atomic_or_plain_t(const atomic_or_plain_t& rhs) noexcept : value(rhs.value) {}
+			atomic_or_plain_t& operator = (const atomic_or_plain_t& rhs) noexcept { value = rhs.value; return *this; }
+			value_t load_relaxed() const noexcept { return value; }
+			value_t load_acquire() const noexcept { return value; }
+			void store_relaxed(value_t v) noexcept { value = v; }
+			void store_release(value_t v) noexcept { value = v; }
+		};
+
+		template <typename value_t>
+		struct atomic_or_plain_t<value_t, true> {
+			std::atomic<value_t> value;
+			explicit atomic_or_plain_t(value_t v = value_t()) noexcept : value(v) {}
+			atomic_or_plain_t(const atomic_or_plain_t& rhs) noexcept : value(rhs.value.load(std::memory_order_relaxed)) {}
+			atomic_or_plain_t& operator = (const atomic_or_plain_t& rhs) noexcept { value.store(rhs.value.load(std::memory_order_relaxed), std::memory_order_relaxed); return *this; }
+			value_t load_relaxed() const noexcept { return value.load(std::memory_order_relaxed); }
+			value_t load_acquire() const noexcept { return value.load(std::memory_order_acquire); }
+			void store_relaxed(value_t v) noexcept { value.store(v, std::memory_order_relaxed); }
+			void store_release(value_t v) noexcept { value.store(v, std::memory_order_release); }
 		};
 	}
 
@@ -1372,22 +1509,32 @@ namespace iris {
 		explicit iris_queue_t(size_t init_count = 0) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(init_count), push_count(init_count), pop_count(init_count), ring_buffer(node_allocator_t::allocate(element_count)) {}
 
 		iris_queue_t(const iris_queue_t& rhs) = delete;
-		iris_queue_t(iris_queue_t&& rhs) noexcept : node_allocator_t(std::move(static_cast<node_allocator_t&>(rhs))), iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(rhs), push_count(rhs.push_count), pop_count(rhs.pop_count), ring_buffer(rhs.ring_buffer) {
+		iris_queue_t(iris_queue_t&& rhs) noexcept : node_allocator_t(std::move(static_cast<node_allocator_t&>(rhs))), iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(rhs), push_count(rhs.push_count.load_relaxed()), pop_count(rhs.pop_count.load_relaxed()), ring_buffer(rhs.ring_buffer) {
 			rhs.ring_buffer = nullptr;
 		}
 
 		iris_queue_t& operator = (const iris_queue_t& rhs) = delete;
 		iris_queue_t& operator = (iris_queue_t&& rhs) noexcept {
 			if (this != &rhs) {
+				if (ring_buffer != nullptr) {
+					for_each([](element_t& e) noexcept { e.~element_t(); });
+					node_allocator_t::deallocate(ring_buffer, element_count);
+					ring_buffer = nullptr;
+				}
+
 				static_cast<node_allocator_t&>(*this) = std::move(static_cast<node_allocator_t&>(rhs));
-				std::swap(ring_buffer, rhs.ring_buffer);
-				std::swap(push_count, rhs.push_count);
-				std::swap(pop_count, rhs.pop_count);
-				// shadows follow the (swapped) counters on both sides.
-				this->set_push_shadow(push_count);
-				this->set_pop_shadow(pop_count);
-				rhs.set_push_shadow(rhs.push_count);
-				rhs.set_pop_shadow(rhs.pop_count);
+				ring_buffer = rhs.ring_buffer;
+				rhs.ring_buffer = nullptr;
+				const size_t w = rhs.push_count.load_relaxed();
+				const size_t r = rhs.pop_count.load_relaxed();
+				push_count.store_relaxed(w);
+				pop_count.store_relaxed(r);
+				rhs.push_count.store_relaxed(0);
+				rhs.pop_count.store_relaxed(0);
+				// push_shadow caches pop_count; pop_shadow caches push_count
+				this->set_push_shadow(r);
+				this->set_pop_shadow(w);
+				rhs.shadow_init(0);
 			}
 
 			return *this;
@@ -1408,63 +1555,61 @@ namespace iris {
 		element_t* push(input_element_t&& t) noexcept(noexcept(element_t(std::forward<input_element_t>(t)))) {
 			auto in_guard = in_fence();
 
-			if (maybe_full()) {
-				// shadow says "might be full": refresh it once, then exact check.
-				this->refresh_pop_cached();
+			const size_t w = push_count.load_relaxed();
+			if (maybe_full_at(w)) {
+				// shadow says "might be full": refresh it once with acquire, then exact check.
+				const size_t r = pop_count.load_acquire();
+				this->set_push_shadow(r);
 
-				if (full()) {
+				if (step_counter(r, static_cast<ptrdiff_t>(element_count)) == w) {
 					return nullptr; // this queue is full, push failed
 				}
 			}
 
-			element_t* result = new (&ring_buffer[push_count % element_count]) element_t(std::forward<input_element_t>(t));
-
-			// place a thread_fence here to ensure that change of ring_buffer[push_index]
-			//   must be visible to other threads after push_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			push_count = step_counter(push_count, 1);
+			element_t* result = new (&ring_buffer[w % element_count]) element_t(std::forward<input_element_t>(t));
+			push_count.store_release(step_counter(w, 1));
 			return result;
 		}
 
 		element_t& top() noexcept {
 			auto guard = out_fence();
 			IRIS_ASSERT(!empty()); // must checked before calling me (memory fence acquire implicited)
-			return *reinterpret_cast<element_t*>(&ring_buffer[pop_count % element_count]);
+			return *reinterpret_cast<element_t*>(&ring_buffer[pop_count.load_relaxed() % element_count]);
 		}
 
 		const element_t& top() const noexcept {
 			auto guard = out_fence();
 			IRIS_ASSERT(!empty()); // must checked before calling me (memory fence acquire implicited)
-			return *reinterpret_cast<const element_t*>(&ring_buffer[pop_count % element_count]);
+			return *reinterpret_cast<const element_t*>(&ring_buffer[pop_count.load_relaxed() % element_count]);
 		}
 
 		element_t& get(size_t index) noexcept {
 			auto guard = out_fence();
 			IRIS_ASSERT(!empty()); // must checked before calling me (memory fence acquire implicited)
-			IRIS_ASSERT(index >= begin_index() && index < end_index());
+			IRIS_ASSERT(diff_counter(index, begin_index()) >= 0 && diff_counter(end_index(), index) > 0);
 			return *reinterpret_cast<element_t*>(&ring_buffer[index % element_count]);
 		}
 
 		const element_t& get(size_t index) const noexcept {
 			auto guard = out_fence();
 			IRIS_ASSERT(!empty()); // must checked before calling me (memory fence acquire implicited)
-			IRIS_ASSERT(index >= begin_index() && index < end_index());
+			IRIS_ASSERT(diff_counter(index, begin_index()) >= 0 && diff_counter(end_index(), index) > 0);
 			return *reinterpret_cast<const element_t*>(&ring_buffer[index % element_count]);
 		}
 
 		template <typename iterator_t>
 		iterator_t push(iterator_t from, iterator_t to) noexcept(noexcept(element_t(*from))) {
 			auto guard = in_fence();
-			if (full()) {
+			const size_t w = push_count.load_relaxed();
+			const size_t r = pop_count.load_acquire();
+			this->set_push_shadow(r);
+			if (step_counter(r, static_cast<ptrdiff_t>(element_count)) == w) {
 				return from;
 			}
 
 			iterator_t org = from;
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
+			size_t windex = w % element_count;
+			const size_t rindex = r % element_count;
 
 			if (rindex <= windex) {
 				while (from != to && windex < element_count) {
@@ -1478,63 +1623,77 @@ namespace iris {
 				new (&ring_buffer[windex++]) element_t(*from++);
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[windex]
-			//   must be visible to other threads after push_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			push_count = step_counter(push_count, from - org);
+			push_count.store_release(step_counter(w, from - org));
 			return from;
 		}
 
 		static constexpr size_t stream_min_bytes = 512;
 
-		// copy slots [wbegin, wend) from `from` (bounded by `to`), large runs go
-		// through NT stores; returns the iterator after the last element.
 		template <typename iterator_t>
-		iterator_t stream_fill(iterator_t from, iterator_t to, size_t wbegin, size_t wend, bool& streamed) {
+		iterator_t stream_fill_fallback(iterator_t from, size_t wbegin, size_t n) {
 			size_t i = wbegin;
-			const size_t n = std::min(static_cast<size_t>(std::distance(from, to)), wend - i);
-
-#if IRIS_NT_STREAM
-			// trivially copyable = raw bytes: the 16B-aligned middle of the run
-			// is written with NT stores and never allocates in producer caches.
-			if /* constexpr */ (spsc_optimized && std::is_trivially_copyable<element_t>::value && is_contiguous_iterator_t<iterator_t>::value) {
-				const size_t bytes = n * sizeof(element_t);
-				if (bytes >= stream_min_bytes) {
-					uint8_t* dst = reinterpret_cast<uint8_t*>(&ring_buffer[i]);
-					const uint8_t* src = reinterpret_cast<const uint8_t*>(&*from);
-					size_t done = 0;
-					const size_t head = std::min<size_t>((sizeof(__m128i) - (reinterpret_cast<uintptr_t>(dst) & (sizeof(__m128i) - 1))) & (sizeof(__m128i) - 1), bytes);
-					if (head != 0) {
-						std::memcpy(dst, src, head);
-						done = head;
-					}
-
-					const size_t vecn = (bytes - done) & ~(sizeof(__m128i) - 1);
-					for (size_t off = 0; off < vecn; off += sizeof(__m128i)) {
-						IRIS_NT_STORE_128(dst + done + off, src + done + off);
-					}
-					done += vecn;
-
-					if (done < bytes) {
-						std::memcpy(dst + done, src + done, bytes - done);
-					}
-
-					streamed = true;
-					std::advance(from, static_cast<ptrdiff_t>(n));
-					return from;
-				}
-			}
-#endif
-
 			const size_t wend_clamped = i + n;
 			while (i < wend_clamped) {
 				new (&ring_buffer[i++]) element_t(*from++);
 			}
-
 			return from;
+		}
+
+#if IRIS_NT_STREAM
+		template <typename iterator_t>
+		iterator_t stream_fill_dispatch(iterator_t from, size_t wbegin, size_t n, bool& streamed, std::true_type) {
+			const size_t bytes = n * sizeof(element_t);
+			if (bytes >= stream_min_bytes) {
+				uint8_t* dst = reinterpret_cast<uint8_t*>(&ring_buffer[wbegin]);
+				const uint8_t* src = reinterpret_cast<const uint8_t*>(&*from);
+				size_t done = 0;
+				const size_t head = std::min<size_t>((sizeof(__m128i) - (reinterpret_cast<uintptr_t>(dst) & (sizeof(__m128i) - 1))) & (sizeof(__m128i) - 1), bytes);
+				if (head != 0) {
+					std::memcpy(dst, src, head);
+					done = head;
+				}
+
+				const size_t vecn = (bytes - done) & ~(sizeof(__m128i) - 1);
+				for (size_t off = 0; off < vecn; off += sizeof(__m128i)) {
+					IRIS_NT_STORE_128(dst + done + off, src + done + off);
+				}
+				done += vecn;
+
+				if (done < bytes) {
+					std::memcpy(dst + done, src + done, bytes - done);
+				}
+
+				streamed = true;
+				std::advance(from, static_cast<ptrdiff_t>(n));
+				return from;
+			}
+
+			return stream_fill_fallback(from, wbegin, n);
+		}
+#endif
+
+		template <typename iterator_t>
+		iterator_t stream_fill_dispatch(iterator_t from, size_t wbegin, size_t n, bool&, std::false_type) {
+			return stream_fill_fallback(from, wbegin, n);
+		}
+
+		// copy slots [wbegin, wend) from `from` (bounded by `to`), large runs go
+		// through NT stores; returns the iterator after the last element.
+		template <typename iterator_t>
+		iterator_t stream_fill(iterator_t from, iterator_t to, size_t wbegin, size_t wend, bool& streamed) {
+			const size_t n = std::min(static_cast<size_t>(std::distance(from, to)), wend - wbegin);
+#if IRIS_NT_STREAM
+			using iter_value_t = typename std::remove_cv<typename std::iterator_traits<iterator_t>::value_type>::type;
+			using can_stream_t = std::integral_constant<bool,
+				spsc_optimized &&
+				std::is_trivially_copyable<element_t>::value &&
+				is_contiguous_iterator_t<iterator_t>::value &&
+				std::is_same<iter_value_t, typename std::remove_cv<element_t>::type>::value>;
+			return stream_fill_dispatch(from, wbegin, n, streamed, can_stream_t());
+#else
+			(void)streamed;
+			return stream_fill_fallback(from, wbegin, n);
+#endif
 		}
 
 		// spsc streaming bulk push, the caller promises never to read these
@@ -1543,13 +1702,16 @@ namespace iris {
 		template <typename iterator_t>
 		iterator_t push_stream(iterator_t from, iterator_t to) noexcept(noexcept(element_t(*from))) {
 			auto guard = in_fence();
-			if (full()) {
+			const size_t w = push_count.load_relaxed();
+			const size_t r = pop_count.load_acquire();
+			this->set_push_shadow(r);
+			if (step_counter(r, static_cast<ptrdiff_t>(element_count)) == w) {
 				return from;
 			}
 
 			iterator_t org = from;
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
+			size_t windex = w % element_count;
+			const size_t rindex = r % element_count;
 			bool streamed = false;
 
 			if (rindex <= windex) {
@@ -1571,26 +1733,20 @@ namespace iris {
 			IRIS_ASSERT(!streamed);
 #endif
 
-			// place a thread_fence here to ensure that change of ring_buffer[windex]
-			//   must be visible to other threads after push_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			this->set_push_shadow(pop_count); // pop_count was read exactly, keep the shadow fresh
-
-			push_count = step_counter(push_count, from - org);
+			push_count.store_release(step_counter(w, from - org));
 			return from;
 		}
 
 		template <typename iterator_t>
-		iterator_t copy(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(element_t(*from))) {
+		iterator_t copy(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(*reinterpret_cast<element_t*>(&ring_buffer[0]) = *from)) {
 			auto guard = in_fence();
-			IRIS_ASSERT(offset >= pop_count && offset < push_count);
+			const size_t w = push_count.load_relaxed();
+			const size_t r = pop_count.load_acquire();
+			IRIS_ASSERT(diff_counter(offset, r) >= 0 && diff_counter(w, offset) > 0);
+			(void)r;
 
-			iterator_t org = from;
 			size_t windex = offset % element_count;
-			size_t rindex = push_count % element_count;
+			const size_t rindex = w % element_count;
 
 			if (rindex <= windex) {
 				while (from != to && windex < element_count) {
@@ -1604,8 +1760,6 @@ namespace iris {
 				*reinterpret_cast<element_t*>(&ring_buffer[windex++]) = *from++;
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[windex]
-			//   must be visible to other threads after push_count being updated.
 			if /* constexpr */ (enable_memory_fence) {
 				std::atomic_thread_fence(std::memory_order_release);
 			}
@@ -1614,13 +1768,15 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t move(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(element_t(*from))) {
+		iterator_t move(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(*reinterpret_cast<element_t*>(&ring_buffer[0]) = std::move(*from))) {
 			auto guard = in_fence();
-			IRIS_ASSERT(offset >= pop_count && offset < push_count);
+			const size_t w = push_count.load_relaxed();
+			const size_t r = pop_count.load_acquire();
+			IRIS_ASSERT(diff_counter(offset, r) >= 0 && diff_counter(w, offset) > 0);
+			(void)r;
 
-			iterator_t org = from;
 			size_t windex = offset % element_count;
-			size_t rindex = push_count % element_count;
+			const size_t rindex = w % element_count;
 
 			if (rindex <= windex) {
 				while (from != to && windex < element_count) {
@@ -1634,8 +1790,6 @@ namespace iris {
 				*reinterpret_cast<element_t*>(&ring_buffer[windex++]) = std::move(*from++);
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[windex]
-			//   must be visible to other threads after push_count being updated.
 			if /* constexpr */ (enable_memory_fence) {
 				std::atomic_thread_fence(std::memory_order_release);
 			}
@@ -1644,16 +1798,18 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t pop(iterator_t from, iterator_t to) noexcept {
+		iterator_t pop(iterator_t from, iterator_t to) noexcept(noexcept(*from++ = std::move(*reinterpret_cast<element_t*>(&ring_buffer[0])))) {
 			auto guard = out_fence();
-			if (empty()) {
+			const size_t r = pop_count.load_relaxed();
+			const size_t w = push_count.load_acquire();
+			this->set_pop_shadow(w);
+			if (r == w) {
 				return from;
 			}
 
 			iterator_t org = from;
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
-			this->set_pop_shadow(push_count); // push_count was read exactly, keep the shadow fresh
+			const size_t windex = w % element_count;
+			size_t rindex = r % element_count;
 
 			if (windex <= rindex) {
 				while (from != to && rindex < element_count) {
@@ -1671,13 +1827,7 @@ namespace iris {
 				element.~element_t();
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[rindex]
-			//   must be visible to other threads after pop_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			pop_count = step_counter(pop_count, from - org);
+			pop_count.store_release(step_counter(r, from - org));
 			return from;
 		}
 
@@ -1685,22 +1835,20 @@ namespace iris {
 			auto guard = out_fence();
 
 			IRIS_ASSERT(!empty());  // must checked before calling me (memory fence acquire implicited)
-			reinterpret_cast<element_t*>(&ring_buffer[pop_count % element_count])->~element_t();
-
-			// place a thread_fence here to ensure that change of ring_buffer[pop_count]
-			//   must be visible to other threads after pop_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			pop_count = step_counter(pop_count, 1);
+			const size_t r = pop_count.load_relaxed();
+			reinterpret_cast<element_t*>(&ring_buffer[r % element_count])->~element_t();
+			pop_count.store_release(step_counter(r, 1));
 		}
 
 		size_t pop(size_t n) noexcept {
 			auto guard = out_fence();
 
-			size_t m = std::min(n, size());
-			size_t rindex = pop_count % element_count;
+			const size_t r = pop_count.load_relaxed();
+			const size_t w = push_count.load_acquire();
+			this->set_pop_shadow(w);
+			const size_t avail = iris_verify_cast<size_t>(diff_counter(w, r));
+			const size_t m = std::min(n, avail);
+			size_t rindex = r % element_count;
 			size_t k = m;
 			while (rindex < element_count && k != 0) {
 				reinterpret_cast<element_t*>(&ring_buffer[rindex++])->~element_t();
@@ -1714,89 +1862,92 @@ namespace iris {
 				} while (--k != 0);
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[rindex]
-			//   must be visible to other threads after pop_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			pop_count = step_counter(pop_count, (ptrdiff_t)m);
+			pop_count.store_release(step_counter(r, static_cast<ptrdiff_t>(m)));
 			return n - m;
 		}
 
 		bool full() const noexcept {
-			return step_counter(pop_count, (ptrdiff_t)element_count) == push_count;
+			return step_counter(pop_count.load_acquire(), static_cast<ptrdiff_t>(element_count)) == push_count.load_relaxed();
 		}
 
 		// optimistic checks with the shadow counters (see iris_spsc_shadow_t):
 		// the shadow only lags behind the actual value, so a negative answer
 		// is always exact, otherwise refresh it once and do the exact check
+		bool maybe_full_at(size_t w) const noexcept {
+			return !spsc_optimized || diff_counter(w, this->push_shadow()) >= static_cast<ptrdiff_t>(element_count);
+		}
+
+		bool maybe_empty_at(size_t r) const noexcept {
+			return !spsc_optimized || diff_counter(this->pop_shadow(), r) <= 0;
+		}
+
 		bool maybe_full() const noexcept {
-			return !spsc_optimized || diff_counter(push_count, this->push_shadow()) >= static_cast<ptrdiff_t>(element_count);
+			return maybe_full_at(push_count.load_relaxed());
 		}
 
 		bool maybe_empty() const noexcept {
-			return !spsc_optimized || diff_counter(this->pop_shadow(), pop_count) <= 0;
+			return maybe_empty_at(pop_count.load_relaxed());
 		}
 
 		void refresh_pop_cached() noexcept {
-			this->set_push_shadow(pop_count);
+			this->set_push_shadow(pop_count.load_acquire());
 		}
 
 		void refresh_push_cached() const noexcept {
-			this->set_pop_shadow(push_count);
+			this->set_pop_shadow(push_count.load_acquire());
 		}
 
 		// consumer-side check: with spsc optimize on, empty() refreshes the
 		// consumer-owned pop_cached_push shadow (see iris_spsc_shadow_t), so it
 		// must not be called concurrently from the producer side.
 		bool empty() const noexcept {
-			if (maybe_empty()) {
-				refresh_push_cached(); // loads push_count; no-op when the switch is off
-
-				if /* constexpr */ (enable_memory_fence) {
-					std::atomic_thread_fence(std::memory_order_acquire);
-				}
-
-				return pop_count == push_count;
+			const size_t r = pop_count.load_relaxed();
+			if (maybe_empty_at(r)) {
+				const size_t w = push_count.load_acquire();
+				this->set_pop_shadow(w);
+				return r == w;
 			}
 
 			// shadow still ahead of pop_count: definitely not empty, and those
-			// elements were made visible to this side when the shadow was set.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_acquire);
-			}
-
+			// elements were already acquired when the shadow was set.
 			return false;
 		}
 
 		size_t size() const noexcept {
-			ptrdiff_t diff = diff_counter(push_count, pop_count);
+			ptrdiff_t diff = diff_counter(push_count.load_acquire(), pop_count.load_acquire());
 			IRIS_ASSERT(diff >= 0);
 			return iris_verify_cast<size_t>(diff);
 		}
 
 		size_t offset() const noexcept {
-			return pop_count;
+			return pop_count.load_relaxed();
 		}
 
 		// returns remaining possible available size with specified alignment
 		size_t pack_size(size_t alignment) const noexcept {
+			IRIS_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
 			IRIS_ASSERT(element_count >= alignment);
-			size_t index = push_count + iris_verify_cast<size_t>((alignment - iris_get_alignment(push_count % element_count)) & (alignment - 1));
-
-			return iris_verify_cast<size_t>(std::min(std::max(index, pop_count + element_count) - index, element_count - (index % element_count)));
+			const size_t w = push_count.load_relaxed();
+			const size_t r = pop_count.load_acquire();
+			const size_t wmod = w % element_count;
+			const size_t pad = (alignment - (wmod & (alignment - 1))) & (alignment - 1);
+			const size_t used = iris_verify_cast<size_t>(diff_counter(w, r));
+			const size_t avail = std::min(element_count - used, element_count - wmod);
+			return avail > pad ? avail - pad : 0;
 		}
 
 		template <typename operation_t>
 		typename std::enable_if<std::is_constructible<std::function<void(element_t*, size_t)>, operation_t>::value>::type for_each(operation_t&& op) noexcept(noexcept(op(std::declval<element_t*>(), 0))) {
 			auto guard = out_fence();
 
-			if (empty())
+			const size_t r = pop_count.load_relaxed();
+			const size_t w = push_count.load_acquire();
+			this->set_pop_shadow(w);
+			if (r == w)
 				return;
 
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
+			const size_t windex = w % element_count;
+			size_t rindex = r % element_count;
 
 			if (rindex >= windex) {
 				size_t n = element_count - rindex;
@@ -1816,11 +1967,14 @@ namespace iris {
 		typename std::enable_if<std::is_constructible<std::function<void(element_t&)>, operation_t>::value>::type for_each(operation_t&& op) noexcept(noexcept(op(std::declval<element_t&>()))) {
 			auto guard = out_fence();
 
-			if (empty())
+			const size_t r = pop_count.load_relaxed();
+			const size_t w = push_count.load_acquire();
+			this->set_pop_shadow(w);
+			if (r == w)
 				return;
 
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
+			const size_t windex = w % element_count;
+			size_t rindex = r % element_count;
 
 			if (rindex >= windex) {
 				while (rindex < element_count) {
@@ -1839,11 +1993,14 @@ namespace iris {
 		typename std::enable_if<std::is_constructible<std::function<void(const element_t*, size_t)>, operation_t>::value>::type for_each(operation_t&& op) const noexcept(noexcept(op(std::declval<const element_t*>(), 0))) {
 			auto guard = out_fence();
 
-			if (empty())
+			const size_t r = pop_count.load_relaxed();
+			const size_t w = push_count.load_acquire();
+			this->set_pop_shadow(w);
+			if (r == w)
 				return;
 
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
+			const size_t windex = w % element_count;
+			size_t rindex = r % element_count;
 
 			if (rindex >= windex) {
 				size_t n = element_count - rindex;
@@ -1863,11 +2020,14 @@ namespace iris {
 		typename std::enable_if<std::is_constructible<std::function<void(const element_t&)>, operation_t>::value>::type for_each(operation_t&& op) const noexcept(noexcept(op(std::declval<const element_t&>()))) {
 			auto guard = out_fence();
 
-			if (empty())
+			const size_t r = pop_count.load_relaxed();
+			const size_t w = push_count.load_acquire();
+			this->set_pop_shadow(w);
+			if (r == w)
 				return;
 
-			size_t windex = push_count % element_count;
-			size_t rindex = pop_count % element_count;
+			const size_t windex = w % element_count;
+			size_t rindex = r % element_count;
 
 			if (rindex >= windex) {
 				while (rindex < element_count) {
@@ -1885,54 +2045,48 @@ namespace iris {
 		element_t* allocate(size_t count, size_t alignment) {
 			auto guard = in_fence();
 
-			IRIS_ASSERT(count >= alignment);
+			IRIS_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
 			IRIS_ASSERT(count <= element_count);
-			// make alignment
-			size_t push_index = push_count % element_count;
-			count += iris_verify_cast<size_t>(alignment - iris_get_alignment(push_index)) & (alignment - 1);
-			if (count > element_count - size()) return nullptr;
+			const size_t w = push_count.load_relaxed();
+			const size_t r = pop_count.load_acquire();
+			this->set_push_shadow(r);
+			const size_t push_index = w % element_count;
+			const size_t pad = (alignment - (push_index & (alignment - 1))) & (alignment - 1);
+			const size_t total = pad + count;
+			const size_t used = iris_verify_cast<size_t>(diff_counter(w, r));
+			if (total > element_count - used) return nullptr;
 
-			size_t next_index = push_index + count;
-			if (count != 1 && next_index > element_count) return nullptr; // non-continous!
+			const size_t next_index = push_index + total;
+			if (next_index > element_count) return nullptr; // non-continuous!
 
-			size_t ret_index = push_index;
+			const size_t ret_index = push_index + pad;
 			for (size_t i = push_index; i != next_index; i++) {
 				new (&ring_buffer[i]) element_t();
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[i]
-			//   must be visible to other threads after pop_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			push_count = step_counter(push_count, (ptrdiff_t)count);
+			push_count.store_release(step_counter(w, static_cast<ptrdiff_t>(total)));
 			return reinterpret_cast<element_t*>(ring_buffer + ret_index);
 		}
 
 		void deallocate(size_t count, size_t alignment) noexcept {
 			auto guard = out_fence();
-			IRIS_ASSERT(count >= alignment);
+			IRIS_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
 			IRIS_ASSERT(count <= element_count);
 
-			// make alignment
-			size_t pop_index = pop_count % element_count;
-			count += iris_verify_cast<size_t>(alignment - iris_get_alignment(pop_index)) & (alignment - 1);
-			IRIS_ASSERT(count <= size());
+			const size_t r = pop_count.load_relaxed();
+			const size_t pop_index = r % element_count;
+			const size_t pad = (alignment - (pop_index & (alignment - 1))) & (alignment - 1);
+			const size_t total = pad + count;
+			IRIS_ASSERT(total <= size());
 
-			size_t next_index = pop_index + count;
+			const size_t next_index = pop_index + total;
+			IRIS_ASSERT(next_index <= element_count);
 
 			for (size_t i = pop_index; i != next_index; i++) {
 				reinterpret_cast<element_t*>(&ring_buffer[i])->~element_t();
 			}
 
-			// place a thread_fence here to ensure that change of ring_buffer[i]
-			//   must be visible to other threads after pop_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			pop_count = step_counter(pop_count, (ptrdiff_t)count);
+			pop_count.store_release(step_counter(r, static_cast<ptrdiff_t>(total)));
 		}
 
 		void reset(size_t init_count) noexcept {
@@ -1944,18 +2098,13 @@ namespace iris {
 
 			auto out_guard = out_fence();
 
-			// place a thread_fence here to ensure that change of ring_buffer
-			//   must be visible to other threads after pop_count & pop_count being updated.
-			if /* constexpr */ (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
 			// shadows must follow the counters: they are only sound as stale
 			// observations from BEHIND the actual value (counters move forward),
 			// and a reset moves them backward.
 			this->shadow_init(init_count);
 
-			push_count = pop_count = init_count;
+			push_count.store_release(init_count);
+			pop_count.store_release(init_count);
 		}
 
 		struct iterator {
@@ -1973,7 +2122,9 @@ namespace iris {
 			}
 
 			iterator operator ++ (int) noexcept {
-				return iterator(queue, step_counter(index, 1));
+				iterator prev = *this;
+				index = step_counter(index, 1);
+				return prev;
 			}
 
 			iterator& operator += (ptrdiff_t count) noexcept {
@@ -2016,12 +2167,13 @@ namespace iris {
 
 		struct const_iterator {
 			using difference_type = ptrdiff_t;
-			using value_type = const element_t;
+			using value_type = element_t;
 			using reference = const element_t&;
 			using pointer = const element_t*;
 			using iterator_category = std::forward_iterator_tag;
 
 			const_iterator(const iris_queue_t* q, size_t i) noexcept : queue(q), index(i) {}
+			const_iterator(const iterator& rhs) noexcept : queue(rhs.queue), index(rhs.index) {}
 
 			const_iterator& operator ++ () noexcept {
 				index = step_counter(index, 1);
@@ -2029,7 +2181,9 @@ namespace iris {
 			}
 
 			const_iterator operator ++ (int) noexcept {
-				return const_iterator(queue, step_counter(index, 1));
+				const_iterator prev = *this;
+				index = step_counter(index, 1);
+				return prev;
 			}
 
 			const_iterator& operator += (ptrdiff_t count) noexcept {
@@ -2069,65 +2223,72 @@ namespace iris {
 		friend struct const_iterator;
 
 		iterator begin() noexcept {
-			return iterator(this, pop_count);
+			return iterator(this, pop_count.load_relaxed());
 		}
 
 		iterator end() noexcept {
-			return iterator(this, push_count);
+			return iterator(this, push_count.load_acquire());
 		}
 
 		const_iterator begin() const noexcept {
-			return const_iterator(this, pop_count);
+			return const_iterator(this, pop_count.load_relaxed());
 		}
 
 		const_iterator end() const noexcept {
-			return const_iterator(this, push_count);
+			return const_iterator(this, push_count.load_acquire());
 		}
 
 		size_t begin_index() const noexcept {
-			return pop_count;
+			return pop_count.load_relaxed();
 		}
 
 		size_t end_index() const noexcept {
-			return push_count;
+			return push_count.load_acquire();
 		}
 
 		size_t get_index(const element_t& e) const noexcept {
 			auto guard = out_fence();
-			const storage_t* p = reinterpret_cast<const storage_t*>(&e);
-			ptrdiff_t index = p - ring_buffer;
-			if (index < 0 || index >= iris_verify_cast<ptrdiff_t>(element_count)) {
+			const uintptr_t addr = reinterpret_cast<uintptr_t>(&e);
+			const uintptr_t base = reinterpret_cast<uintptr_t>(ring_buffer);
+			if (addr < base || addr >= base + element_count * sizeof(storage_t)) {
 				return ~static_cast<size_t>(0); // not belong to me
 			}
 
-			return pop_count + iris_verify_cast<size_t>((size_t)index >= (pop_count % element_count) ? (size_t)index - (pop_count % element_count) : (size_t)index + element_count - (pop_count % element_count));
+			const size_t slot = static_cast<size_t>((addr - base) / sizeof(storage_t));
+			const size_t r = pop_count.load_relaxed();
+			const size_t rmod = r % element_count;
+			const size_t delta = slot >= rmod ? (slot - rmod) : (slot + element_count - rmod);
+			return step_counter(r, static_cast<ptrdiff_t>(delta));
 		}
 
 		// why step_counter and diff_count except simple mod ?
 		// if element_count_pow_two is false (e.g. max element count = 3), the overflow of integer index (2^n) is not compatible with mod operation
-		static size_t step_counter(size_t count, ptrdiff_t delta) {
-			size_t result = count + delta;
-			if /* constexpr */ (!element_count_pow_two) {
-				result = result >= counter_limit ? iris_verify_cast<size_t>(result - counter_limit) : result; // cmov is faster than mod
+		static size_t step_counter(size_t count, ptrdiff_t delta) noexcept {
+			if (element_count_pow_two) {
+				return count + static_cast<size_t>(delta);
+			} else if (delta >= 0) {
+				size_t result = count + static_cast<size_t>(delta);
+				return result >= counter_limit ? result - counter_limit : result;
+			} else {
+				size_t d = static_cast<size_t>(-delta);
+				return count >= d ? count - d : count + counter_limit - d;
 			}
-
-			return result;
 		}
 
-		static ptrdiff_t diff_counter(size_t lhs, size_t rhs) {
-			if /* constexpr */ (element_count_pow_two) {
-				return (ptrdiff_t)lhs - (ptrdiff_t)rhs;
+		static ptrdiff_t diff_counter(size_t lhs, size_t rhs) noexcept {
+			if (element_count_pow_two) {
+				return static_cast<ptrdiff_t>(lhs - rhs);
 			} else {
-				ptrdiff_t diff = lhs + counter_limit - rhs;
-				return diff >= counter_limit ? diff - counter_limit : diff;  // cmov is faster than mod
+				size_t diff = lhs >= rhs ? (lhs - rhs) : (lhs + counter_limit - rhs);
+				return diff >= counter_limit / 2 ? -static_cast<ptrdiff_t>(counter_limit - diff) : static_cast<ptrdiff_t>(diff);
 			}
 		}
 
 	protected:
 		// spsc cache-line split: counters on separate lines so each end touches
 		// its own line, read-only ring_buffer pointer gets one more line
-		alignas(spsc_optimized ? IRIS_CACHE_LINE_SIZE : alignof(size_t)) size_t push_count; // write count (producer side)
-		alignas(spsc_optimized ? IRIS_CACHE_LINE_SIZE : alignof(size_t)) size_t pop_count; // read count (consumer side)
+		alignas(spsc_optimized ? IRIS_CACHE_LINE_SIZE : alignof(size_t)) impl::atomic_or_plain_t<size_t, enable_memory_fence> push_count; // write count (producer side)
+		alignas(spsc_optimized ? IRIS_CACHE_LINE_SIZE : alignof(size_t)) impl::atomic_or_plain_t<size_t, enable_memory_fence> pop_count; // read count (consumer side)
 		alignas(spsc_optimized ? IRIS_CACHE_LINE_SIZE : alignof(storage_t*)) storage_t* ring_buffer;
 	};
 
@@ -2139,16 +2300,16 @@ namespace iris {
 		struct node_t : sub_queue_t<element_t, debug_allocator_t, enable_memory_fence, enable_spsc_optimize> {
 			template <typename alloc_rebind_t>
 			explicit node_t(const alloc_rebind_t& allocator, size_t init_count) : sub_queue_t<element_t, debug_allocator_t, enable_memory_fence, enable_spsc_optimize>(allocator, init_count), next(nullptr) {}
-			node_t* next; // chain next queue
+			atomic_or_plain_t<node_t*, enable_memory_fence> next; // chain next queue
 		};
 	}
 
 	// chain kfifos to make variant capacity.
-	template <typename value_t, template <typename...> class allocator_t = iris_default_block_allocator_t, bool enable_memory_fence = true, typename listener_t = void, template <typename...> class debug_allocator_t = allocator_t, bool enable_spsc_optimize = enable_memory_fence>
-	struct iris_queue_list_t : protected allocator_t<impl::node_t<value_t, allocator_t, enable_memory_fence, allocator_t, enable_spsc_optimize>>, protected enable_in_out_fence_t<> {
+	template <typename value_t, template <typename...> class queue_allocator_t = iris_default_block_allocator_t, bool enable_memory_fence = true, typename listener_t = void, template <typename...> class debug_allocator_t = queue_allocator_t, bool enable_spsc_optimize = enable_memory_fence>
+	struct iris_queue_list_t : protected debug_allocator_t<impl::node_t<value_t, queue_allocator_t, enable_memory_fence, debug_allocator_t, enable_spsc_optimize>>, protected enable_in_out_fence_t<> {
 		using element_t = value_t;
 		using value_type = value_t; // ducktype surface alias for container contracts
-		using node_t = impl::node_t<element_t, debug_allocator_t, enable_memory_fence, debug_allocator_t, enable_spsc_optimize>;
+		using node_t = impl::node_t<element_t, queue_allocator_t, enable_memory_fence, debug_allocator_t, enable_spsc_optimize>;
 		using node_allocator_t = debug_allocator_t<node_t>;
 
 		static constexpr size_t block_size = iris_extract_block_size<element_t, debug_allocator_t>::value;
@@ -2161,33 +2322,36 @@ namespace iris {
 		explicit iris_queue_list_t(const node_allocator_t& allocator) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : node_allocator_t(allocator), push_head(nullptr), pop_head(nullptr) {
 			node_t* p = node_allocator_t::allocate(1);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), 0);
-			push_head = pop_head = p;
+			push_head.store_relaxed(p);
+			pop_head.store_relaxed(p);
 			iterator_counter = element_count;
 		}
 
 		iris_queue_list_t() noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : push_head(nullptr), pop_head(nullptr) {
 			node_t* p = node_allocator_t::allocate(1);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), 0);
-			push_head = pop_head = p;
+			push_head.store_relaxed(p);
+			pop_head.store_relaxed(p);
 			iterator_counter = element_count;
 		}
 
-		iris_queue_list_t(iris_queue_list_t&& rhs) noexcept {
-			IRIS_ASSERT(static_cast<node_allocator_t&>(*this) == static_cast<node_allocator_t&>(rhs));
-			push_head = rhs.push_head;
-			pop_head = rhs.pop_head;
-			iterator_counter = rhs.iterator_counter;
-
-			rhs.push_head = nullptr;
-			rhs.pop_head = nullptr;
+		iris_queue_list_t(iris_queue_list_t&& rhs) noexcept : node_allocator_t(std::move(static_cast<node_allocator_t&>(rhs))), push_head(rhs.push_head.load_relaxed()), pop_head(rhs.pop_head.load_relaxed()), iterator_counter(rhs.iterator_counter) {
+			rhs.push_head.store_relaxed(nullptr);
+			rhs.pop_head.store_relaxed(nullptr);
 		}
 
 		iris_queue_list_t& operator = (iris_queue_list_t&& rhs) noexcept {
 			if (this != &rhs) {
 				IRIS_ASSERT(static_cast<node_allocator_t&>(*this) == static_cast<node_allocator_t&>(rhs));
 				// just swap pointers.
-				std::swap(push_head, rhs.push_head);
-				std::swap(pop_head, rhs.pop_head);
+				node_t* ph = push_head.load_relaxed();
+				push_head.store_relaxed(rhs.push_head.load_relaxed());
+				rhs.push_head.store_relaxed(ph);
+
+				node_t* poh = pop_head.load_relaxed();
+				pop_head.store_relaxed(rhs.pop_head.load_relaxed());
+				rhs.pop_head.store_relaxed(poh);
+
 				std::swap(iterator_counter, rhs.iterator_counter);
 			}
 
@@ -2195,11 +2359,11 @@ namespace iris {
 		}
 
 		~iris_queue_list_t() noexcept {
-			if (pop_head != nullptr) {
-				node_t* q = pop_head;
+			node_t* q = pop_head.load_relaxed();
+			if (q != nullptr) {
 				while (q != nullptr) {
 					node_t* p = q;
-					q = q->next;
+					q = q->next.load_relaxed();
 
 					p->~node_t();
 					node_allocator_t::deallocate(p, 1);
@@ -2209,19 +2373,23 @@ namespace iris {
 	
 		// Chain a new node_t at the head and return it (empty, ready for pushes).
 		node_t* chain_node() {
-			const size_t begin = push_head->end_index();
+			node_t* head = push_head.load_relaxed();
+			const size_t begin = head->end_index();
+			node_t* existing = head->next.load_relaxed();
+			if (existing != nullptr) {
+				existing->reset(begin);
+				iterator_counter = node_t::step_counter(begin, element_count);
+				push_head.store_release(existing);
+				return existing;
+			}
+
 			node_t* p = node_allocator_t::allocate(1);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), begin);
 			iterator_counter = node_t::step_counter(begin, element_count);
 
 			// chain new node_t at head.
-			push_head->next = p;
-
-			if (enable_memory_fence) {
-				std::atomic_thread_fence(std::memory_order_release);
-			}
-
-			push_head = p;
+			head->next.store_release(p);
+			push_head.store_release(p);
 			invoke_node_insert<listener_t>(p);
 			return p;
 		}
@@ -2233,7 +2401,7 @@ namespace iris {
 			// push into the current node; on full, chain a new node and retry there.
 			// (the node's push performs the optimistic SPSC check internally, so the
 			// exact cross-line full() read only happens once per capacity window.)
-			element_t* w = push_head->push(std::forward<input_element_t>(t));
+			element_t* w = push_head.load_relaxed()->push(std::forward<input_element_t>(t));
 			if (w == nullptr) {
 				w = chain_node()->push(std::forward<input_element_t>(t));
 			}
@@ -2244,7 +2412,7 @@ namespace iris {
 		template <typename iterator_t>
 		iterator_t push(iterator_t from, iterator_t to) noexcept(noexcept(std::declval<node_t>().push(from, to))) {
 			auto guard = in_fence();
-			from = push_head->push(from, to);
+			from = push_head.load_relaxed()->push(from, to);
 
 			while (from != to) {
 				// full
@@ -2259,7 +2427,7 @@ namespace iris {
 		template <typename iterator_t>
 		iterator_t push_stream(iterator_t from, iterator_t to) noexcept(noexcept(std::declval<node_t>().push_stream(from, to))) {
 			auto guard = in_fence();
-			from = push_head->push_stream(from, to);
+			from = push_head.load_relaxed()->push_stream(from, to);
 
 			while (from != to) {
 				// full
@@ -2270,9 +2438,10 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t copy(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(std::declval<node_t>().push(from, to))) {
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
-				if ((ptrdiff_t)p->end_index() - (ptrdiff_t)offset > 0) {
+		iterator_t copy(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(std::declval<node_t>().copy(from, to, offset))) {
+			node_t* tail = push_head.load_acquire();
+			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
+				if (node_t::diff_counter(p->end_index(), offset) > 0) {
 					// copy from current node_t
 					iterator_t org = from;
 					from = p->copy(from, to, offset);
@@ -2282,15 +2451,19 @@ namespace iris {
 
 					offset += (from - org);
 				}
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
 			return from;
 		}
 
 		template <typename iterator_t>
-		iterator_t move(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(std::declval<node_t>().push(from, to))) {
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
-				if ((ptrdiff_t)p->end_index() - (ptrdiff_t)offset > 0) {
+		iterator_t move(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(std::declval<node_t>().move(from, to, offset))) {
+			node_t* tail = push_head.load_acquire();
+			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
+				if (node_t::diff_counter(p->end_index(), offset) > 0) {
 					// move from current node_t
 					iterator_t org = from;
 					from = p->move(from, to, offset);
@@ -2300,26 +2473,33 @@ namespace iris {
 
 					offset += (from - org);
 				}
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
 			return from;
 		}
 
 		size_t end_index() const noexcept {
-			return push_head->end_index();
+			return push_head.load_acquire()->end_index();
 		}
 
 		size_t begin_index() const noexcept {
-			return pop_head->begin_index();
+			return pop_head.load_relaxed()->begin_index();
 		}
 
 		size_t get_index(const element_t& element) const noexcept {
 			auto guard = out_fence();
-			for (const node_t* p = pop_head; p != push_head->next; p = p->next) {
+			const node_t* tail = push_head.load_acquire();
+			for (const node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				size_t index = p->get_index(element);
 				if (index != ~static_cast<size_t>(0)) {
 					return index;
 				}
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
 			return ~static_cast<size_t>(0);
@@ -2327,38 +2507,44 @@ namespace iris {
 
 		const element_t& get(size_t index) const noexcept {
 			auto guard = out_fence();
-
-			for (const node_t* p = pop_head; p != push_head->next; p = p->next) {
-				if ((ptrdiff_t)p->end_index() - (ptrdiff_t)index > 0) {
+			const node_t* tail = push_head.load_acquire();
+			for (const node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
+				if (node_t::diff_counter(p->end_index(), index) > 0) {
 					return p->get(index);
 				}
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
-			return push_head->get(index);
+			return tail->get(index);
 		}
 
 		element_t& get(size_t index) noexcept {
 			auto guard = out_fence();
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
-				if ((ptrdiff_t)p->end_index() - (ptrdiff_t)index > 0) {
+			node_t* tail = push_head.load_acquire();
+			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
+				if (node_t::diff_counter(p->end_index(), index) > 0) {
 					return p->get(index);
 				}
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
-			return push_head->get(index);
+			return tail->get(index);
 		}
 
 		template <typename iterator_t>
-		iterator_t pop(iterator_t from, iterator_t to) noexcept {
+		iterator_t pop(iterator_t from, iterator_t to) noexcept(noexcept(std::declval<node_t>().pop(from, to))) {
 			auto guard = out_fence();
 
 			while (true) {
-				iterator_t next = pop_head->pop(from, to);
+				iterator_t next = pop_head.load_relaxed()->pop(from, to);
 				if (from == next) {
-					cleanup_empty();
-
-					if (next == to)
+					if (next == to || !cleanup_empty()) {
 						return next;
+					}
 				}
 
 				from = next;
@@ -2367,13 +2553,15 @@ namespace iris {
 
 		bool cleanup_empty() noexcept {
 			// current queue is empty, remove it from list.
-			if (pop_head != push_head && pop_head->empty()) {
-				node_t* p = pop_head;
-				pop_head = p->next;
+			node_t* head = pop_head.load_relaxed();
+			node_t* tail = push_head.load_acquire();
+			if (head != tail && head->empty()) {
+				node_t* next = head->next.load_acquire();
+				pop_head.store_release(next);
 
-				p->~node_t();
-				invoke_node_remove<listener_t>(p);
-				node_allocator_t::deallocate(p, 1);
+				invoke_node_remove<listener_t>(head);
+				head->~node_t();
+				node_allocator_t::deallocate(head, 1);
 				return true;
 			} else {
 				return false;
@@ -2383,10 +2571,10 @@ namespace iris {
 		element_t& top() noexcept {
 			auto guard = out_fence();
 			if /* constexpr */ (enable_memory_fence) {
-				cleanup_empty();
+				while (cleanup_empty()) {}
 			}
 
-			return pop_head->top();
+			return pop_head.load_relaxed()->top();
 		}
 
 		// front() is the next element to pop, same as top()
@@ -2396,20 +2584,20 @@ namespace iris {
 		const element_t& top() const noexcept {
 			auto guard = out_fence();
 			if /* constexpr */ (enable_memory_fence) {
-				const_cast<iris_queue_list_t*>(this)->cleanup_empty();
+				while (const_cast<iris_queue_list_t*>(this)->cleanup_empty()) {}
 			}
 
-			return pop_head->top();
+			return pop_head.load_relaxed()->top();
 		}
 
 		void pop() noexcept {
 			auto guard = out_fence();
 
 			if /* constexpr */ (enable_memory_fence) {
-				cleanup_empty();
+				while (cleanup_empty()) {}
 			}
 
-			pop_head->pop();
+			pop_head.load_relaxed()->pop();
 			cleanup_empty();
 		}
 
@@ -2417,12 +2605,13 @@ namespace iris {
 			auto guard = out_fence();
 
 			if /* constexpr */ (enable_memory_fence) {
-				cleanup_empty();
+				while (cleanup_empty()) {}
 			}
 
 			while (n != 0) {
-				size_t m = std::min(n, pop_head->size());
-				pop_head->pop(m);
+				node_t* head = pop_head.load_relaxed();
+				size_t m = std::min(n, head->size());
+				head->pop(m);
 				n -= m;
 
 				// current queue is empty, remove it from list.
@@ -2435,29 +2624,41 @@ namespace iris {
 		}
 
 		bool empty() const noexcept {
-			if (pop_head->empty()) {
-				if (pop_head != push_head) {
-					if /* constexpr */ (enable_memory_fence) {
-						std::atomic_thread_fence(std::memory_order_acquire);
-					}
-
-					return push_head->empty();
-				} else {
-					return true;
-				}
-			} else {
+			const node_t* head = pop_head.load_relaxed();
+			if (!head->empty()) {
 				return false;
 			}
+
+			const node_t* tail = push_head.load_acquire();
+			if (head == tail) {
+				return true;
+			}
+
+			const node_t* next = head->next.load_acquire();
+			if (next == nullptr) {
+				return true;
+			}
+
+			// middle nodes between head and tail are guaranteed non-empty
+			if (next != tail) {
+				return false;
+			}
+
+			return next->empty();
 		}
 
 		bool probe(size_t request_size) const noexcept {
 			size_t counter = 0;
 			// sum up all sub queues
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
+			const node_t* tail = push_head.load_acquire();
+			for (const node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				counter += p->size();
 				if (counter >= request_size) {
 					return true;
 				}
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
 			return false;
@@ -2466,20 +2667,24 @@ namespace iris {
 		size_t size() const noexcept {
 			size_t counter = 0;
 			// sum up all sub queues
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
+			const node_t* tail = push_head.load_acquire();
+			for (const node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				counter += p->size();
+
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 
 			return counter;
 		}
 
 		size_t offset() const noexcept {
-			return pop_head->offset();
+			return pop_head.load_relaxed()->offset();
 		}
 
 		// returns pack size in current node
 		size_t pack_size(size_t alignment) const noexcept {
-			size_t v = push_head->pack_size(alignment);
+			size_t v = push_head.load_acquire()->pack_size(alignment);
 			return v == 0 ? full_pack_size() : v;
 		}
 
@@ -2492,30 +2697,31 @@ namespace iris {
 			auto in_guard = in_fence();
 			auto out_guard = out_fence();
 
-			node_t* p = push_head = pop_head;
+			node_t* p = pop_head.load_relaxed();
+			push_head.store_relaxed(p);
 			p->reset(0); // always reserved
 			iterator_counter = element_count;
 
 			node_t* q = p;
-			p = p->next;
+			p = p->next.load_relaxed();
 
 			while (p != nullptr && iterator_counter < reserved) {
 				p->reset(iterator_counter);
 				iterator_counter = node_t::step_counter(iterator_counter, element_count);
 				q = p;
-				p = p->next;
+				p = p->next.load_relaxed();
 			}
 
 			while (p != nullptr) {
 				node_t* t = p;
-				p = p->next;
+				p = p->next.load_relaxed();
 
-				t->~node_t();
 				invoke_node_remove<listener_t>(t);
+				t->~node_t();
 				node_allocator_t::deallocate(t, 1);
 			}
 
-			q->next = nullptr;
+			q->next.store_release(nullptr);
 		}
 
 		void clear() noexcept {
@@ -2525,16 +2731,22 @@ namespace iris {
 		template <typename operation_t>
 		void for_each(operation_t&& op) noexcept(noexcept(std::declval<node_t>().for_each(op))) {
 			auto guard = out_fence();
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
+			node_t* tail = push_head.load_acquire();
+			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				p->for_each(op);
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 		}
 
 		template <typename operation_t>
-		void for_each(operation_t&& op) const noexcept(noexcept(std::declval<node_t>().for_each(op))) {
+		void for_each(operation_t&& op) const noexcept(noexcept(std::declval<const node_t>().for_each(op))) {
 			auto guard = out_fence();
-			for (node_t* p = pop_head; p != push_head->next; p = p->next) {
+			const node_t* tail = push_head.load_acquire();
+			for (const node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				p->for_each(op);
+				if (p == tail) break;
+				p = p->next.load_acquire();
 			}
 		}
 
@@ -2545,7 +2757,7 @@ namespace iris {
 			using pointer = element_t*;
 			using iterator_category = std::forward_iterator_tag;
 
-			iterator(node_t* n = nullptr, size_t i = 0u) noexcept : current_node(n), it(i) {}
+			iterator(node_t* n = nullptr, size_t i = 0u) noexcept : it(i), current_node(n) {}
 
 			iterator& operator ++ () noexcept {
 				step();
@@ -2572,7 +2784,7 @@ namespace iris {
 					ptrdiff_t c = node_t::diff_counter(n->end_index(), sub);
 					if (count >= c) {
 						count -= c;
-						node_t* t = n->next;
+						node_t* t = n->next.load_acquire();
 						if (t == nullptr) {
 							return iterator(n, n->end_index());
 						}
@@ -2580,7 +2792,7 @@ namespace iris {
 						n = t;
 						sub = t->begin_index();
 					} else {
-						return iterator(n, node_t::step_counter(n->begin_index(), count));
+						return iterator(n, node_t::step_counter(sub, count));
 					}
 				}
 			}
@@ -2592,7 +2804,7 @@ namespace iris {
 
 				while (t != current_node) {
 					count += node_t::diff_counter(t->end_index(), sub);
-					t = t->next;
+					t = t->next.load_acquire();
 					sub = t->begin_index();
 				}
 
@@ -2619,7 +2831,7 @@ namespace iris {
 			bool step() noexcept {
 				it = node_t::step_counter(it, 1);
 				if (it == current_node->end_index()) {
-					node_t* n = current_node->next;
+					node_t* n = current_node->next.load_acquire();
 					if (n == nullptr) {
 						return false;
 					}
@@ -2643,11 +2855,12 @@ namespace iris {
 		struct const_iterator {
 			using difference_type = ptrdiff_t;
 			using value_type = element_t;
-			using reference = element_t&;
-			using pointer = element_t*;
+			using reference = const element_t&;
+			using pointer = const element_t*;
 			using iterator_category = std::forward_iterator_tag;
 
-			const_iterator(const node_t* n = nullptr, size_t i = 0u) noexcept : current_node(n), it(i) {}
+			const_iterator(const node_t* n = nullptr, size_t i = 0u) noexcept : it(i), current_node(n) {}
+			const_iterator(const iterator& rhs) noexcept : it(rhs.it), current_node(rhs.current_node) {}
 
 			const_iterator& operator ++ () noexcept {
 				step();
@@ -2674,7 +2887,7 @@ namespace iris {
 					ptrdiff_t c = node_t::diff_counter(n->end_index(), sub);
 					if (count >= c) {
 						count -= c;
-						node_t* t = n->next;
+						const node_t* t = n->next.load_acquire();
 						if (t == nullptr) {
 							return const_iterator(n, n->end_index());
 						}
@@ -2682,7 +2895,7 @@ namespace iris {
 						n = t;
 						sub = t->begin_index();
 					} else {
-						return const_iterator(n, node_t::step_counter(n->begin_index(), count));
+						return const_iterator(n, node_t::step_counter(sub, count));
 					}
 				}
 			}
@@ -2694,7 +2907,7 @@ namespace iris {
 
 				while (t != current_node) {
 					count += node_t::diff_counter(t->end_index(), sub);
-					t = t->next;
+					t = t->next.load_acquire();
 					sub = t->begin_index();
 				}
 
@@ -2721,7 +2934,7 @@ namespace iris {
 			bool step() noexcept {
 				it = node_t::step_counter(it, 1);
 				if (it == current_node->end_index()) {
-					const node_t* n = current_node->next;
+					const node_t* n = current_node->next.load_acquire();
 					if (n == nullptr) {
 						return false;
 					}
@@ -2741,30 +2954,30 @@ namespace iris {
 		friend struct const_iterator;
 
 		iterator begin() noexcept {
-			node_t* p = pop_head;
 			if /* constexpr */ (enable_memory_fence) {
-				cleanup_empty();
+				while (cleanup_empty()) {}
 			}
 
+			node_t* p = pop_head.load_relaxed();
 			return iterator(p, p->begin_index());
 		}
 
 		iterator end() noexcept {
-			node_t* p = push_head;
+			node_t* p = push_head.load_acquire();
 			return iterator(p, p->end_index());
 		}
 
 		const_iterator begin() const noexcept {
-			node_t* p = pop_head;
 			if /* constexpr */ (enable_memory_fence) {
-				const_cast<iris_queue_list_t*>(this)->cleanup_empty();
+				while (const_cast<iris_queue_list_t*>(this)->cleanup_empty()) {}
 			}
 
-			return const_iterator(p, (static_cast<const node_t*>(p))->begin_index());
+			const node_t* p = pop_head.load_relaxed();
+			return const_iterator(p, p->begin_index());
 		}
 
 		const_iterator end() const noexcept {
-			const node_t* p = push_head;
+			const node_t* p = push_head.load_acquire();
 			return const_iterator(p, p->end_index());
 		}
 
@@ -2786,14 +2999,14 @@ namespace iris {
 		}
 
 	protected:
-		node_t* push_head = nullptr;
-		node_t* pop_head = nullptr; // pop_head is always prior to push_head.
+		impl::atomic_or_plain_t<node_t*, enable_memory_fence> push_head;
+		impl::atomic_or_plain_t<node_t*, enable_memory_fence> pop_head; // pop_head is always prior to push_head.
 		size_t iterator_counter = 0;
 	};
 
-	template <typename value_t, template <typename...> class allocator_t = iris_default_block_allocator_t, template <typename...> class debug_allocator_t = allocator_t>
-	struct iris_queue_quick_list_t : iris_queue_list_t<value_t, allocator_t, false, iris_queue_quick_list_t<value_t, allocator_t>> {
-		using base_t = iris_queue_list_t<value_t, debug_allocator_t, false, iris_queue_quick_list_t<value_t, debug_allocator_t>>;
+	template <typename value_t, template <typename...> class queue_allocator_t = iris_default_block_allocator_t, template <typename...> class debug_allocator_t = queue_allocator_t>
+	struct iris_queue_quick_list_t : iris_queue_list_t<value_t, queue_allocator_t, false, iris_queue_quick_list_t<value_t, queue_allocator_t, debug_allocator_t>, debug_allocator_t> {
+		using base_t = iris_queue_list_t<value_t, queue_allocator_t, false, iris_queue_quick_list_t<value_t, queue_allocator_t, debug_allocator_t>, debug_allocator_t>;
 		using element_t = typename base_t::element_t;
 		using node_t = typename base_t::node_t;
 		using node_allocator_t = typename base_t::node_allocator_t;
@@ -2803,11 +3016,11 @@ namespace iris {
 		iris_queue_quick_list_t& operator = (const iris_queue_quick_list_t& rhs) = delete;
 
 		explicit iris_queue_quick_list_t(const node_allocator_t& allocator) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(allocator), address_to_nodes(allocator), nodes(allocator) {
-			node_insert(base_t::pop_head);
+			node_insert(base_t::pop_head.load_relaxed());
 		}
 
 		iris_queue_quick_list_t() noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(), address_to_nodes(), nodes() {
-			node_insert(base_t::pop_head);
+			node_insert(base_t::pop_head.load_relaxed());
 		}
 		
 		~iris_queue_quick_list_t() noexcept {
@@ -2817,9 +3030,11 @@ namespace iris {
 
 		iris_queue_quick_list_t(iris_queue_quick_list_t&& rhs) noexcept : base_t(std::move(rhs)), address_to_nodes(std::move(rhs.address_to_nodes)), nodes(std::move(rhs.nodes)) {}
 		iris_queue_quick_list_t& operator = (iris_queue_quick_list_t&& rhs) noexcept {
-			base_t::operator = (std::move(rhs));
-			nodes = std::move(rhs.nodes);
-			address_to_nodes = std::move(rhs.address_to_nodes);
+			if (this != &rhs) {
+				base_t::operator = (std::move(rhs));
+				std::swap(nodes, rhs.nodes);
+				std::swap(address_to_nodes, rhs.address_to_nodes);
+			}
 
 			return *this;
 		}
@@ -2850,7 +3065,7 @@ namespace iris {
 			size_t hi = nodes.size();
 			while (lo < hi) {
 				size_t mid = lo + (hi - lo) / 2;
-				if (nodes[mid]->end_index() <= index) {
+				if (node_t::diff_counter(nodes[mid]->end_index(), index) <= 0) {
 					lo = mid + 1;
 				} else {
 					hi = mid;
@@ -2859,7 +3074,7 @@ namespace iris {
 
 			// An index past the list end resolves to the head, whose get()
 			// reports the out-of-range slot (same contract as the base class).
-			return lo < nodes.size() ? nodes[lo] : base_t::push_head;
+			return lo < nodes.size() ? nodes[lo] : base_t::push_head.load_relaxed();
 		}
 
 		const element_t& get(size_t index) const noexcept {
@@ -2899,7 +3114,7 @@ namespace iris {
 	template <typename interface_t, typename queue_t, size_t block_size = default_block_size>
 	struct iris_pool_t : protected enable_in_out_fence_t<> {
 		using element_t = typename queue_t::element_t;
-		iris_pool_t(size_t size = block_size / sizeof(element_t)) : max_size(size) {
+		iris_pool_t(size_t size = block_size / sizeof(element_t)) : max_size(size), pooled_count(0) {
 #if IRIS_DEBUG
 			allocated.store(0, std::memory_order_release);
 #endif
@@ -2910,14 +3125,15 @@ namespace iris {
 
 		void clear() noexcept {
 #if IRIS_DEBUG
-			IRIS_ASSERT(allocated == queue.size()); // all acquire() must release() before destruction
-			allocated = 0;
+			IRIS_ASSERT(allocated.load(std::memory_order_acquire) == pooled_count.load(std::memory_order_acquire)); // all acquire() must release() before destruction
+			allocated.store(0, std::memory_order_relaxed);
 #endif
 			queue.for_each([this](element_t& element) {
 				static_cast<interface_t*>(this)->template release_element<element_t>(std::move(element));
 			});
 
-			queue.clear();
+			pooled_count.store(0, std::memory_order_relaxed);
+			queue.reset(0);
 		}
 
 		// acquire an element from pool or by allocating a new one
@@ -2932,6 +3148,7 @@ namespace iris {
 			} else {
 				element_t value = std::move(queue.top());
 				queue.pop();
+				pooled_count.fetch_sub(1, std::memory_order_relaxed);
 				return value;
 			}
 		}
@@ -2940,8 +3157,9 @@ namespace iris {
 		void release(element_t&& element) noexcept(noexcept(std::declval<interface_t>().template release_element<element_t>(std::declval<element_t>())) && noexcept(std::declval<queue_t>().push(std::declval<element_t>()))) {
 			auto guard = in_fence();
 
-			if (queue.size() < max_size) {
+			if (pooled_count.load(std::memory_order_relaxed) < max_size) {
 				queue.push(std::move(element));
+				pooled_count.fetch_add(1, std::memory_order_relaxed);
 			} else {
 #if IRIS_DEBUG
 				allocated.fetch_sub(1, std::memory_order_relaxed);
@@ -2952,6 +3170,7 @@ namespace iris {
 
 	protected:
 		size_t max_size;
+		std::atomic<size_t> pooled_count;
 #if IRIS_DEBUG
 		std::atomic<size_t> allocated;
 #endif
@@ -2979,7 +3198,7 @@ namespace iris {
 		}
 
 		const_iterator end() const noexcept {
-			return barrier;
+			return const_iterator(barrier);
 		}
 
 		size_t size() const noexcept {
@@ -3008,6 +3227,8 @@ namespace iris {
 				frames.pop();
 				return true;
 			} else {
+				// refresh barrier so it does not dangle if pop() reclaimed the old head node
+				barrier = queue.begin();
 				return false;
 			}
 		}
@@ -3044,7 +3265,7 @@ namespace iris {
 				std::atomic<quantity_t>& q = quantities[i];
 				quantity_t expected = q.load(std::memory_order_acquire);
 				while (!(expected < m)) {
-					if (q.compare_exchange_weak(expected, expected - m, std::memory_order_relaxed)) {
+					if (q.compare_exchange_weak(expected, expected - m, std::memory_order_acq_rel, std::memory_order_acquire)) {
 						break;
 					}
 				}
@@ -3093,7 +3314,7 @@ namespace iris {
 			guard_t(const guard_t&) noexcept = delete;
 			guard_t(guard_t&& rhs) noexcept : host(rhs.host), amount(rhs.amount) { rhs.host = nullptr; }
 
-			explicit operator bool() noexcept {
+			explicit operator bool() const noexcept {
 				return host != nullptr;
 			}
 
@@ -3128,14 +3349,16 @@ namespace iris {
 		iris_cache_t(allocator_t&& alloc) : storage_t(std::forward<allocator_t>(alloc)) {}
 
 		// only support const for_each
-		// count skipped elements
 		template <typename operation_t>
-		void for_each(operation_t&& op) const noexcept(noexcept(std::declval<storage_t::node_t>().for_each(op))) {
+		void for_each(operation_t&& op) const noexcept(noexcept(std::declval<const typename storage_t::node_t>().for_each(op))) {
 			auto guard = storage_t::out_fence();
-			for (typename storage_t::node_t* p = storage_t::pop_head; p != storage_t::push_head->next; p = p->next) {
-				p->for_each([&op, p](element_t* t, size_t n) {
-					op(t, p == storage_t::push_head ? n : storage_t::element_count);
+			const typename storage_t::node_t* tail = storage_t::push_head.load_relaxed();
+			for (const typename storage_t::node_t* p = storage_t::pop_head.load_relaxed(); p != nullptr; ) {
+				p->for_each([&op](const element_t* t, size_t n) {
+					op(t, n);
 				});
+				if (p == tail) break;
+				p = p->next.load_relaxed();
 			}
 		}
 
@@ -3165,8 +3388,10 @@ namespace iris {
 			auto guard = storage_t::in_fence();
 
 			element_t* address;
-			while ((address = storage_t::push_head->allocate(count, alignment)) == nullptr) {
-				if (storage_t::push_head->next == nullptr) {
+			typename storage_t::node_t* head = storage_t::push_head.load_relaxed();
+			while ((address = head->allocate(count, alignment)) == nullptr) {
+				typename storage_t::node_t* next = head->next.load_relaxed();
+				if (next == nullptr) {
 					auto* p = storage_t::node_allocator_t::allocate(1);
 					new (p) typename storage_t::node_t(static_cast<typename storage_t::node_allocator_t&>(*this), storage_t::iterator_counter);
 					storage_t::iterator_counter = storage_t::node_t::step_counter(storage_t::iterator_counter, storage_t::element_count);
@@ -3174,13 +3399,14 @@ namespace iris {
 					address = p->allocate(count, alignment); // must success
 					IRIS_ASSERT(address != nullptr);
 
-					storage_t::push_head->next = p;
+					head->next.store_relaxed(p);
 					// no memory fence
-					storage_t::push_head = p;
+					storage_t::push_head.store_relaxed(p);
 					break;
 				}
 
-				storage_t::push_head = storage_t::push_head->next;
+				head = next;
+				storage_t::push_head.store_relaxed(head);
 			}
 
 			return address;
@@ -3202,18 +3428,15 @@ namespace iris {
 		using is_always_equal = std::false_type;
 
 		template <typename morph_t>
-		struct rebind { using other = iris_cache_allocator_t<morph_t, base_t>; };
-		using allocator_t = iris_cache_t<base_t>;
+		struct rebind { using other = iris_cache_allocator_t<morph_t, base_t, block_size, large_allocator_t>; };
+		using allocator_t = iris_cache_t<base_t, block_size>;
 		allocator_t* allocator;
 
 		iris_cache_allocator_t(allocator_t* alloc) noexcept : allocator(alloc) {}
 		iris_cache_allocator_t(const iris_cache_allocator_t& al) noexcept : allocator(al.allocator) {}
 
-#ifdef _MSC_VER
-		// maybe a bug of vc (debug), just add these lines to make compiler happy
 		template <typename morph_t>
-		iris_cache_allocator_t(const iris_cache_allocator_t<morph_t, base_t>& rhs) noexcept : allocator(rhs.allocator) {}
-#endif
+		iris_cache_allocator_t(const iris_cache_allocator_t<morph_t, base_t, block_size, large_allocator_t>& rhs) noexcept : allocator(rhs.allocator) {}
 
 		template <typename morph_t>
 		bool operator == (const morph_t& rhs) const noexcept {
@@ -3227,13 +3450,13 @@ namespace iris {
 
 		pointer address(reference x) const noexcept {
 			return &x;
-		};
+		}
 
 		const_pointer address(const_reference x) const noexcept {
 			return &x;
 		}
 
-		size_type max_size() const {
+		size_type max_size() const noexcept {
 			return ~(size_type)0 / sizeof(element_t);
 		}
 
@@ -3256,11 +3479,16 @@ namespace iris {
 		}
 
 		pointer allocate(size_type n, const void* hint = nullptr) {
+			(void)hint;
 			IRIS_ASSERT(allocator != nullptr);
 			static_assert(sizeof(element_t) % sizeof(base_t) == 0, "must be aligned.");
+			if (n > max_size()) {
+				return nullptr;
+			}
 			size_t count = n * sizeof(element_t) / sizeof(base_t);
+			const size_t align_elems = (alignof(element_t) + sizeof(base_t) - 1) / sizeof(base_t);
 			if (count <= allocator_t::full_pack_size()) {
-				return reinterpret_cast<pointer>(allocator->allocate_linear(count, alignof(element_t)));
+				return reinterpret_cast<pointer>(allocator->allocate_linear(count, align_elems));
 			} else {
 				return reinterpret_cast<pointer>(large_allocator_t<element_t>::allocate(n));
 			}
