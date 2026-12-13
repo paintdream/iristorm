@@ -45,36 +45,49 @@ SOFTWARE.
 namespace iris {
 	// standard coroutine interface settings
 	namespace impl {
-		template <typename return_t, template <typename...> class function_t>
+		template <typename derived_t, typename return_t, template <typename...> class function_t>
 		struct promise_type_base {
 			constexpr std::suspend_always initial_suspend() noexcept { return std::suspend_always(); }
-			constexpr std::suspend_never final_suspend() noexcept { return std::suspend_never(); }
 
-			// call completion handle when returning a value
-			// notice that value must be a rvalue and this completion is happened before destruction of living local variables in coroutine body
-			void return_value(return_t&& value) noexcept {
+			// Store return value; if a user completion callback was registered,
+			// invoke it here (before child locals are destroyed) to preserve the
+			// complete()/then() contract. co_await continuations resume in
+			// final_suspend() *after* child locals and the child frame are destroyed.
+			void return_value(return_t&& value) noexcept(std::is_nothrow_move_constructible_v<return_t>) {
 				if (completion) {
-					completion(std::coroutine_handle<decltype(*this)>::from_promise(*this).address(), std::move(value));
+					completion(std::coroutine_handle<derived_t>::from_promise(*static_cast<derived_t*>(this)).address(), std::move(value));
+				} else if (continuation_result != nullptr) {
+					continuation_result->emplace(std::move(value));
 				}
 			}
 
-			// currently we do not handle unexcepted exceptions
-			void unhandled_exception() noexcept { return std::terminate(); }
+			template <typename u_t = return_t, typename std::enable_if<std::is_copy_constructible<u_t>::value, int>::type = 0>
+			void return_value(const return_t& value) noexcept(std::is_nothrow_copy_constructible_v<return_t> && std::is_nothrow_move_constructible_v<return_t>) {
+				if (completion) {
+					return_t copy(value);
+					completion(std::coroutine_handle<derived_t>::from_promise(*static_cast<derived_t*>(this)).address(), std::move(copy));
+				} else if (continuation_result != nullptr) {
+					continuation_result->emplace(value);
+				}
+			}
+
+			// currently we do not handle unexpected exceptions
+			void unhandled_exception() noexcept { std::terminate(); }
 			function_t<void(void*, return_t&&)> completion;
+			std::optional<return_t>* continuation_result = nullptr;
 		};
 
-		template <template <typename...> class function_t>
-		struct promise_type_base<void, function_t> {
+		template <typename derived_t, template <typename...> class function_t>
+		struct promise_type_base<derived_t, void, function_t> {
 			constexpr std::suspend_always initial_suspend() noexcept { return std::suspend_always(); }
-			constexpr std::suspend_never final_suspend() noexcept { return std::suspend_never(); }
 
 			void return_void() noexcept {
 				if (completion) {
-					completion(std::coroutine_handle<decltype(*this)>::from_promise(*this).address());
+					completion(std::coroutine_handle<derived_t>::from_promise(*static_cast<derived_t*>(this)).address());
 				}
 			}
 
-			void unhandled_exception() noexcept { return std::terminate(); }
+			void unhandled_exception() noexcept { std::terminate(); }
 			function_t<void(void*)> completion;
 		};
 	}
@@ -130,13 +143,48 @@ namespace iris {
 	struct iris_coroutine_t {
 		using return_type_t = return_t;
 
-		struct promise_type : impl::promise_type_base<return_t, function_t> {
+		struct promise_type : impl::promise_type_base<promise_type, return_t, function_t> {
 			// Coroutine fiber name (see named()); nullptr = no fiber tracking.
 			const char* coro_identifier = nullptr;
+			std::coroutine_handle<> continuation{};
+			const char* continuation_fiber = nullptr;
+			std::atomic<bool>* continuation_handshake = nullptr;
 
 			iris_coroutine_t get_return_object() noexcept {
 				return iris_coroutine_t(std::coroutine_handle<promise_type>::from_promise(*this));
 			}
+
+			struct final_awaiter_t {
+				constexpr bool await_ready() const noexcept { return false; }
+
+				std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> self) const noexcept {
+					auto& p = self.promise();
+					std::coroutine_handle<> next = p.continuation;
+					const char* next_fiber = p.continuation_fiber;
+					const char* child_fiber = p.coro_identifier;
+					std::atomic<bool>* handshake = p.continuation_handshake;
+
+					// All child locals are already destroyed; destroy the child frame
+					// BEFORE resuming the parent so resources/locks are fully released.
+					self.destroy();
+
+					if (next && handshake->exchange(true, std::memory_order_acq_rel)) {
+						if (next_fiber == child_fiber) {
+							// Same fiber lane: true O(1) stack symmetric transfer.
+							return next;
+						} else {
+							IRIS_PROFILE_COROUTINE_RESUME(next, next_fiber);
+							next.resume();
+						}
+					}
+
+					return std::noop_coroutine();
+				}
+
+				constexpr void await_resume() const noexcept {}
+			};
+
+			constexpr final_awaiter_t final_suspend() noexcept { return final_awaiter_t{}; }
 		};
 
 		explicit iris_coroutine_t(std::coroutine_handle<promise_type>&& h) : handle(std::move(h)) {}
@@ -148,6 +196,11 @@ namespace iris {
 		iris_coroutine_t& operator = (const iris_coroutine_t& rhs) = delete;
 		iris_coroutine_t& operator = (iris_coroutine_t&& rhs) noexcept {
 			if (this != &rhs) {
+				if (handle) {
+					IRIS_ASSERT(!handle);
+					IRIS_PROFILE_COROUTINE_DESTROY(handle, handle.promise().coro_identifier);
+					handle.destroy();
+				}
 				handle = std::exchange(rhs.handle, std::coroutine_handle<promise_type>());
 			}
 
@@ -155,7 +208,11 @@ namespace iris {
 		}
 
 		~iris_coroutine_t() noexcept {
-			IRIS_ASSERT(!handle); // must call run() before destruction
+			IRIS_ASSERT(!handle); // must call run() or co_await before destruction
+			if (handle) {
+				IRIS_PROFILE_COROUTINE_DESTROY(handle, handle.promise().coro_identifier);
+				handle.destroy();
+			}
 		}
 
 		// set a unique, optional completion handler
@@ -173,8 +230,8 @@ namespace iris {
 		// Unlike complete(), this wrapper first moves the coroutine result into
 		// an owned call frame, then invokes the user callback without exposing
 		// the coroutine frame address.  That narrows the lifetime hazard around
-		// final_suspend() == suspend_never: user code no longer receives a
-		// reference directly tied to the coroutine frame.
+		// completion: user code no longer receives a reference directly tied to
+		// the coroutine frame.
 		template <typename func_t, typename type_t = return_t>
 		typename std::enable_if<std::is_void_v<type_t>, iris_coroutine_t&>::type then(func_t&& func) noexcept(noexcept(std::declval<iris_coroutine_t&>().complete(std::declval<function_t<void()>>()))) {
 			function_t<void()> callback(std::forward<func_t>(func));
@@ -214,7 +271,7 @@ namespace iris {
 			return std::move(*this);
 		}
 
-		// run coroutine intermediately
+		// run coroutine immediately
 		void run() noexcept(noexcept(std::declval<std::coroutine_handle<promise_type>>().resume())) {
 			IRIS_ASSERT(handle);
 			std::coroutine_handle<promise_type> execute_handle(std::move(handle));
@@ -223,52 +280,69 @@ namespace iris {
 			execute_handle.resume();
 		}
 
-		// iris_coroutine_t is also awaitable, so here we implement await_* series methods
-		constexpr bool await_ready() const noexcept {
-			return false;
-		}
+		// Standalone awaiter returned by operator co_await(): owns the child
+		// handle and lives directly inside the awaiting coroutine's frame, so
+		// `co_await std::move(ref_param)` never dangles even if the caller's
+		// iris_coroutine_t object dies immediately upon suspension.
+		struct awaiter_t {
+			struct void_t {};
+			std::coroutine_handle<promise_type> handle;
+			std::conditional_t<std::is_void_v<return_t>, void_t, std::optional<return_t>> await_result;
+			std::atomic<bool> await_handshake{ false };
 
-		// chain execution
-		bool await_suspend(std::coroutine_handle<> parent_handle) {
-			// Fiber of the PARENT coroutine: the completion callback below
-			// resumes the parent from inside THIS coroutine's completion (a
-			// nested resume), so it must switch to the parent's fiber lane for
-			// the duration of that resume and switch back afterwards.
-			const char* parent_fiber = IRIS_PROFILE_COROUTINE_CURRENT();
-			if constexpr (!std::is_void_v<return_t>) {
-				complete([this, parent_handle = std::move(parent_handle), parent_fiber](void*, return_t&& value) mutable noexcept(noexcept(std::declval<std::coroutine_handle<>>().resume())) {
-					await_result.emplace(std::move(value));
-					if (await_handshake.exchange(true, std::memory_order_acq_rel)) {
-						// Resuming may destroy this awaiter; do not access it afterwards.
-						std::coroutine_handle<> handle = parent_handle;
-						const char* fiber = parent_fiber;
-						IRIS_PROFILE_COROUTINE_RESUME(handle, fiber);
-						handle.resume();
-					}
-				});
-			} else {
-				complete([this, parent_handle = std::move(parent_handle), parent_fiber](void*) mutable noexcept(noexcept(std::declval<std::coroutine_handle<>>().resume())) {
-					if (await_handshake.exchange(true, std::memory_order_acq_rel)) {
-						std::coroutine_handle<> handle = parent_handle;
-						const char* fiber = parent_fiber;
-						IRIS_PROFILE_COROUTINE_RESUME(handle, fiber);
-						handle.resume();
-					}
-				});
+			explicit awaiter_t(std::coroutine_handle<promise_type> h) noexcept : handle(h) {}
+			awaiter_t(const awaiter_t&) = delete;
+			awaiter_t& operator = (const awaiter_t&) = delete;
+			awaiter_t(awaiter_t&&) = delete;
+			awaiter_t& operator = (awaiter_t&&) = delete;
+
+			~awaiter_t() noexcept {
+				if (handle) {
+					IRIS_PROFILE_COROUTINE_DESTROY(handle, handle.promise().coro_identifier);
+					handle.destroy();
+				}
 			}
 
-			run();
-			// The first side publishes completion/suspension; the second proceeds.
-			// After publication completion may destroy this awaiter on another thread.
-			return !await_handshake.exchange(true, std::memory_order_acq_rel);
+			constexpr bool await_ready() const noexcept {
+				return false;
+			}
+
+			bool await_suspend(std::coroutine_handle<> parent_handle) noexcept {
+				std::coroutine_handle<promise_type> child = std::exchange(handle, std::coroutine_handle<promise_type>());
+				IRIS_ASSERT(child);
+				auto& p = child.promise();
+				IRIS_ASSERT(!p.completion);
+				p.continuation = parent_handle;
+				p.continuation_fiber = IRIS_PROFILE_COROUTINE_CURRENT();
+				p.continuation_handshake = &await_handshake;
+				if constexpr (!std::is_void_v<return_t>) {
+					p.continuation_result = &await_result;
+				}
+
+				{
+					IRIS_PROFILE_COROUTINE_RESUME(child, p.coro_identifier);
+					child.resume();
+				}
+
+				// The first side publishes completion/suspension; the second proceeds.
+				// Returning false resumes the parent inline without suspending.
+				return !await_handshake.exchange(true, std::memory_order_acq_rel);
+			}
+
+			return_t await_resume() noexcept {
+				if constexpr (!std::is_void_v<return_t>) {
+					IRIS_ASSERT(await_result.has_value());
+					return std::move(*await_result);
+				}
+			}
+		};
+
+		awaiter_t operator co_await () & noexcept {
+			return awaiter_t(move_handle());
 		}
 
-		// carry out return value
-		return_t await_resume() noexcept {
-			if constexpr (!std::is_void_v<return_t>) {
-				IRIS_ASSERT(await_result.has_value());
-				return std::move(*await_result);
-			}
+		awaiter_t operator co_await () && noexcept {
+			return awaiter_t(move_handle());
 		}
 
 		operator std::coroutine_handle<promise_type>() noexcept {
@@ -292,10 +366,7 @@ namespace iris {
 		}
 
 	protected:
-		struct void_t {};
 		std::coroutine_handle<promise_type> handle;
-		std::conditional_t<std::is_void_v<return_t>, void_t, std::optional<return_t>> await_result;
-		std::atomic<bool> await_handshake{ false };
 	};
 
 	// Self-identify the enclosing coroutine's fiber lane from inside its body:
@@ -340,18 +411,14 @@ namespace iris {
 		// notice that we do not initialize `caller` here, let `await_suspend` do
 		// parallel_priority: ~size_t(0) means no parallization, other value indicates the dispatch priority of parallel routines
 		template <typename callable_t>
-		iris_awaitable_t(warp_t* target_warp, callable_t&& f, size_t p) noexcept : caller(nullptr), target(target_warp), parallel_priority(p), func(std::forward<callable_t>(f)), resume_handle(std::coroutine_handle()) {
+		iris_awaitable_t(warp_t* target_warp, callable_t&& f, size_t p) noexcept(std::is_nothrow_constructible_v<func_t, callable_t&&>) : caller(nullptr), target(target_warp), parallel_priority(p), func(std::forward<callable_t>(f)), resume_handle(std::coroutine_handle<>()) {
 			IRIS_ASSERT(target_warp != nullptr || parallel_priority == ~size_t(0));
-			if constexpr (!std::is_void_v<return_t>) {
-				ret = return_t();
-			}
-
 			status.store(0u, std::memory_order_relaxed);
 		}
 
 		~iris_awaitable_t() noexcept {
 			IRIS_ASSERT(await_ready() || status.load(std::memory_order_acquire) == 0u);
-			IRIS_ASSERT(resume_handle == std::coroutine_handle());
+			IRIS_ASSERT(resume_handle == std::coroutine_handle<>());
 		}
 
 		// always suspended
@@ -370,9 +437,9 @@ namespace iris {
 		//     across different warps unless that behavior is intended.
 		//   * Returns true if this call actually performed the dispatch, false
 		//     if it had already been dispatched (e.g. by await_suspend).
-		bool dispatch() noexcept {
+		bool dispatch() {
 			// already dispatched?
-			if (status.fetch_or(status_mask_dispatched, std::memory_order_release) & status_mask_dispatched) {
+			if (status.fetch_or(status_mask_dispatched, std::memory_order_acq_rel) & status_mask_dispatched) {
 				return false;
 			}
 
@@ -388,12 +455,13 @@ namespace iris {
 				if constexpr (std::is_void_v<return_t>) {
 					func();
 				} else {
-					ret = func(); // auto moved here
+					ret.emplace(func());
 				}
 
-				if (status.fetch_or(status_mask_completed, std::memory_order_release) & status_mask_waited) {
-					auto handle = std::exchange(resume_handle, std::coroutine_handle());
-					IRIS_PROFILE_COROUTINE_RESUME(handle, coro_identifier);
+				if (status.fetch_or(status_mask_completed, std::memory_order_acq_rel) & status_mask_waited) {
+					auto handle = std::exchange(resume_handle, std::coroutine_handle<>());
+					const char* fiber = coro_identifier;
+					IRIS_PROFILE_COROUTINE_RESUME(handle, fiber);
 					handle.resume();
 				}
 			} else {
@@ -403,53 +471,32 @@ namespace iris {
 						if constexpr (std::is_void_v<return_t>) {
 							func();
 						} else {
-							ret = func();
+							ret.emplace(func());
 						}
 
-						if (status.fetch_or(status_mask_completed, std::memory_order_release) & status_mask_waited) {
+						if (status.fetch_or(status_mask_completed, std::memory_order_acq_rel) & status_mask_waited) {
 							resume_one();
 						}
 					});
 				} else {
+					auto callback = [this]() mutable {
+						if constexpr (std::is_void_v<return_t>) {
+							func();
+						} else {
+							ret.emplace(func());
+						}
+
+						if (status.fetch_or(status_mask_completed, std::memory_order_acq_rel) & status_mask_waited) {
+							resume_one();
+						}
+					};
+
 					if (parallel_priority == ~size_t(0)) {
 						// targeting to a valid warp
-						// prepare callback first
-						auto callback = [this]() mutable noexcept(noexcept(func()) && noexcept(std::declval<iris_awaitable_t>().resume_one())) {
-							if constexpr (std::is_void_v<return_t>) {
-								func();
-							} else {
-								ret = func();
-							}
-
-							if (status.fetch_or(status_mask_completed, std::memory_order_release) & status_mask_waited) {
-								resume_one();
-							}
-						};
-
 						target->queue_routine_post(std::move(callback));
 					} else {
-						// suspend the target warp
-						target->suspend();
-
-						// let async_worker running them, so multiple routines around the same target could be executed in parallel
-						typename warp_t::suspend_guard_t guard(target);
-						target->get_async_worker().queue([this]() mutable noexcept(noexcept(func()) && noexcept(std::declval<iris_awaitable_t>().resume_one()) && noexcept(target->resume())) {
-							typename warp_t::suspend_guard_t guard(target);
-							if constexpr (std::is_void_v<return_t>) {
-								func();
-							} else {
-								ret = func();
-							}
-
-							guard.cleanup();
-							target->resume();
-
-							if (status.fetch_or(status_mask_completed, std::memory_order_release) & status_mask_waited) {
-								resume_one();
-							}
-						}, parallel_priority);
-
-						guard.cleanup();
+						// route through queue_routine_parallel_post so target warp exclusion is preserved
+						target->queue_routine_parallel_post(std::move(callback), parallel_priority);
 					}
 				}
 			}
@@ -476,7 +523,8 @@ namespace iris {
 
 		return_t await_resume() noexcept {
 			if constexpr (!std::is_void_v<return_t>) {
-				return std::move(ret);
+				IRIS_ASSERT(ret.has_value());
+				return std::move(*ret);
 			}
 		}
 
@@ -490,7 +538,7 @@ namespace iris {
 			if (caller != nullptr) {
 				// notice that the condition `caller != target` holds
 				// so we can use `post` to skip self-queueing check
-				caller->queue_routine_post([handle = std::exchange(resume_handle, std::coroutine_handle()), fiber]() mutable noexcept(noexcept(resume_handle.resume())) {
+				caller->queue_routine_post([handle = std::exchange(resume_handle, std::coroutine_handle<>()), fiber]() mutable noexcept(noexcept(resume_handle.resume())) {
 					// Locals (not the enclosing captures): MSVC cannot reference
 					// an enclosing lambda's captures from a nested lambda.
 					auto h = handle;
@@ -502,7 +550,7 @@ namespace iris {
 				// otherwise dispatch to thread pool
 				// notice that we mustn't call handle.resume() directly
 				// since it may blocks execution of current warp
-				target->get_async_worker().queue([handle = std::exchange(resume_handle, std::coroutine_handle()), fiber]() mutable noexcept(noexcept(resume_handle.resume())) {
+				target->get_async_worker().queue([handle = std::exchange(resume_handle, std::coroutine_handle<>()), fiber]() mutable noexcept(noexcept(resume_handle.resume())) {
 					auto h = handle;
 					const char* f = fiber;
 					IRIS_PROFILE_COROUTINE_RESUME(h, f);
@@ -519,18 +567,18 @@ namespace iris {
 		func_t func;
 		std::coroutine_handle<> resume_handle;
 		const char* coro_identifier = nullptr;
-		std::conditional_t<std::is_void_v<return_t>, void_t, return_t> ret;
+		std::conditional_t<std::is_void_v<return_t>, void_t, std::optional<return_t>> ret;
 	};
 
 	// simple wrapper for constructing an awaitable object
 	template <typename warp_t, typename iris_func_t>
-	auto iris_awaitable(warp_t* target_warp, iris_func_t&& func) noexcept {
+	auto iris_awaitable(warp_t* target_warp, iris_func_t&& func) noexcept(std::is_nothrow_constructible_v<std::decay_t<iris_func_t>, iris_func_t&&>) {
 		return iris_awaitable_t<warp_t, std::decay_t<iris_func_t>>(target_warp, std::forward<iris_func_t>(func), ~size_t(0));
 	}
 
 	// simple wrapper for constructing an awaitable object in parallel
 	template <typename warp_t, typename iris_func_t>
-	auto iris_awaitable_parallel(warp_t* target_warp, iris_func_t&& func, size_t priority = 0) noexcept {
+	auto iris_awaitable_parallel(warp_t* target_warp, iris_func_t&& func, size_t priority = 0) noexcept(std::is_nothrow_constructible_v<std::decay_t<iris_func_t>, iris_func_t&&>) {
 		IRIS_ASSERT(priority != ~size_t(0));
 		return iris_awaitable_t<warp_t, std::decay_t<iris_func_t>>(target_warp, std::forward<iris_func_t>(func), priority);
 	}
@@ -539,7 +587,14 @@ namespace iris {
 	template <typename warp_t>
 	struct iris_switch_t {
 		using async_worker_t = typename warp_t::async_worker_t;
-		iris_switch_t(warp_t* target_warp, warp_t* other_warp, bool parallel_target_warp, bool parallel_other_warp) noexcept : source(warp_t::get_current()), target(target_warp), other(other_warp), parallel_target(parallel_target_warp), parallel_other(parallel_other_warp) {}
+		iris_switch_t(warp_t* target_warp, warp_t* other_warp, bool parallel_target_warp, bool parallel_other_warp) noexcept
+			: source(warp_t::get_current()), target(target_warp), other(other_warp), parallel_target(parallel_target_warp), parallel_other(parallel_other_warp) {
+			if (other != nullptr && other == target) {
+				other = nullptr;
+				parallel_target = parallel_target && parallel_other;
+				parallel_other = false;
+			}
+		}
 
 		bool await_ready() const noexcept {
 			if (parallel_target || parallel_other)
@@ -563,7 +618,7 @@ namespace iris {
 			} else if (parallel_other) {
 				other->suspend();
 				typename warp_t::suspend_guard_t guard(other);
-				if (!other->running()) {
+				if (!other->running_seq_cst()) {
 					IRIS_PROFILE_COROUTINE_RESUME(handle, fiber);
 					handle.resume();
 					return;
@@ -600,6 +655,7 @@ namespace iris {
 			coro_identifier = IRIS_PROFILE_COROUTINE_CURRENT();
 			if (target == nullptr) {
 				std::swap(other, target);
+				std::swap(parallel_other, parallel_target);
 			}
 
 			if (target == nullptr) {
@@ -609,9 +665,9 @@ namespace iris {
 					handler(std::move(handle));
 				});
 			} else {
-				// dispatching under warp context
-				if (parallel_target && target->get_async_worker().get_current_thread_index() != ~size_t(0)) {
-					target->queue_routine_parallel([this, handle = std::move(handle)]() mutable {
+				// Always post (never self-execute inline while source warp may still be held)
+				if (parallel_target) {
+					target->queue_routine_parallel_post([this, handle = std::move(handle)]() mutable {
 						handler(std::move(handle));
 					});
 				} else {
@@ -642,25 +698,12 @@ namespace iris {
 	}
 
 	// switch to any warp from specified range [from, to]
-	//
-	// Concurrency note:
-	//   We post a copy of `shared_handle` to every candidate warp.  The first
-	//   callback to win the `exchange()` race captures the handle and writes
-	//   `selected`; every later callback observes a null handle and becomes a
-	//   no-op.  The early `break` is purely an optimization -- correctness
-	//   does not depend on it -- because losing callbacks never touch state.
-	//
-	//   The winning callback is the *only* writer to `selected`, so no
-	//   atomic is needed: the `shared_handle->first.exchange(..., release)`
-	//   that publishes the win synchronizes-with the resumed coroutine's
-	//   later `await_resume()` read via the std::coroutine_handle resume
-	//   barrier.
 	template <typename iterator_t>
 	struct iris_select_t {
 		using warp_t = std::decay_t<decltype(*std::declval<iterator_t>())>;
 		using async_worker_t = typename warp_t::async_worker_t;
 
-		iris_select_t(iterator_t from, iterator_t to) noexcept : begin(from), end(to), selected(nullptr) {
+		iris_select_t(iterator_t from, iterator_t to) noexcept : selected(nullptr), begin(from), end(to) {
 			IRIS_ASSERT(from != to);
 			IRIS_ASSERT(warp_t::get_current() == nullptr);
 		}
@@ -670,26 +713,38 @@ namespace iris {
 		}
 
 		void await_suspend(std::coroutine_handle<> handle) {
-			// Fiber of the selecting coroutine: the winning warp task
-			// resumes it later.
-			coro_identifier = IRIS_PROFILE_COROUTINE_CURRENT();
-			// all warps are busy, so we need to post tasks to them
-			auto shared_handle = std::make_shared<std::pair<std::atomic<std::coroutine_handle<>>, iris_select_t*>>(std::move(handle), this);
-			for (iterator_t p = begin; p != end; ++p) {
+			// Copy iterators and fiber locally before posting: once iteration 0
+			// posts, another thread can win the race, resume the coroutine, and
+			// destroy `this` before the loop finishes.
+			const char* fiber = IRIS_PROFILE_COROUTINE_CURRENT();
+			iterator_t p = begin;
+			iterator_t end_it = end;
+			coro_identifier = fiber;
+
+			struct shared_state_t {
+				std::atomic<std::coroutine_handle<>> handle;
+				iris_select_t* self;
+				const char* fiber;
+				shared_state_t(std::coroutine_handle<> h, iris_select_t* s, const char* f) noexcept : handle(h), self(s), fiber(f) {}
+			};
+
+			auto shared_state = std::make_shared<shared_state_t>(std::move(handle), this, fiber);
+			for (; p != end_it; ++p) {
 				warp_t* target = &(*p);
 
-				target->queue_routine_post([shared_handle, target]() mutable noexcept(noexcept(handle.resume())) {
+				target->queue_routine_post([shared_state, target]() mutable noexcept(noexcept(handle.resume())) {
 					// taken and go execute
-					auto handle = shared_handle->first.exchange(std::coroutine_handle<>(), std::memory_order_release);
-					if (handle) {
-						shared_handle->second->selected = target;
-						IRIS_PROFILE_COROUTINE_RESUME(handle, shared_handle->second->coro_identifier);
-						handle.resume();
+					auto h = shared_state->handle.exchange(std::coroutine_handle<>(), std::memory_order_acq_rel);
+					if (h) {
+						shared_state->self->selected = target;
+						const char* f = shared_state->fiber;
+						IRIS_PROFILE_COROUTINE_RESUME(h, f);
+						h.resume();
 					}
 				});
 
-				// already dispatched to one warp sucessfully, just give up the remaining
-				if (shared_handle->first.load(std::memory_order_acquire) == std::coroutine_handle<>())
+				// already dispatched to one warp successfully, just give up the remaining
+				if (shared_state->handle.load(std::memory_order_acquire) == std::coroutine_handle<>())
 					break;
 			}
 		}
@@ -746,10 +801,10 @@ namespace iris {
 		}
 
 		// dispatch coroutine based on warp status
-		void dispatch(info_t&& info) {
+		static void dispatch_on(async_worker_t& worker, info_t&& info) {
 			const char* fiber = info.coro_identifier;
 			if constexpr (std::is_same_v<warp_t, void>) {
-				async_worker.queue([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
+				worker.queue([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
 					// Locals (not the enclosing captures): MSVC cannot reference
 					// an enclosing lambda's captures from a nested lambda.
 					auto h = handle;
@@ -760,7 +815,7 @@ namespace iris {
 			} else {
 				warp_t* target = info.warp;
 				if (target == nullptr) {
-					async_worker.queue([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
+					worker.queue([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
 						auto h = handle;
 						const char* f = fiber;
 						IRIS_PROFILE_COROUTINE_RESUME(h, f);
@@ -777,6 +832,10 @@ namespace iris {
 			}
 		}
 
+		void dispatch(info_t&& info) {
+			dispatch_on(async_worker, std::move(info));
+		}
+
 		async_worker_t& async_worker;
 	};
 
@@ -791,7 +850,7 @@ namespace iris {
 			return signaled.load(std::memory_order_acquire) != 0;
 		}
 
-		void await_suspend(std::coroutine_handle<> handle) {
+		bool await_suspend(std::coroutine_handle<> handle) {
 			info_t info = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
 
 			// already signaled?
@@ -800,31 +859,33 @@ namespace iris {
 				// double check
 				if (signaled.load(std::memory_order_acquire) == 0) {
 					handles.emplace_back(std::move(info));
-					return;
+					return true;
 				}
 			}
 
-			iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(info));
+			return false;
 		}
 
 		constexpr void await_resume() const noexcept {}
 
-		void reset() noexcept {
+		void reset() {
+			std::lock_guard<std::mutex> guard(lock);
 			signaled.store(0, std::memory_order_release);
 		}
 
 		// notify all waiting coroutines
 		void notify() {
+			async_worker_t& worker = this->async_worker;
 			std::vector<info_t> set_handles;
 			do {
 				std::lock_guard<std::mutex> guard(lock);
-				signaled.store(1, std::memory_order_relaxed);
+				signaled.store(1, std::memory_order_release);
 
 				std::swap(set_handles, handles);
 			} while (false);
 
 			for (auto&& info : set_handles) {
-				iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(info));
+				iris_sync_t<warp_t, async_worker_t>::dispatch_on(worker, std::move(info));
 			}
 		}
 
@@ -837,13 +898,12 @@ namespace iris {
 
 	// pipe-like multiple coroutine synchronization (mpmc/spsc).
 	//
-	// The default `mutex_t = std::mutex` is correct for MPMC use.  You may
-	// substitute `iris_no_mutex_t` *only* when external synchronization
-	// guarantees that emplace() and the await side never observe a torn
-	// view of the handshake (e.g., a strictly serialized SPSC pair where
-	// emplace and co_await each happen on a dedicated warp).  In the
-	// no-mutex mode the rendezvous re-check is elided, so a generic SPSC
-	// use without the above guarantee may lose wakeups.
+	// The default `mutex_t = std::mutex` is correct for MPMC/cross-warp use.
+	// You may substitute `iris_no_mutex_t` *only* when external synchronization
+	// guarantees that emplace() and the await side never run concurrently
+	// (e.g. both run on the SAME warp or on a single thread). Two separate
+	// warps execute in parallel on different threads and therefore require
+	// `std::mutex`.
 	template <typename element_t, typename warp_t, typename async_worker_t = typename warp_t::async_worker_t, typename mutex_t = std::mutex>
 	struct iris_pipe_t : iris_sync_t<warp_t, async_worker_t> {
 		iris_pipe_t(async_worker_t& worker) : iris_sync_t<warp_t, async_worker_t>(worker) {
@@ -879,7 +939,7 @@ namespace iris {
 			waiting_count.fetch_add(1, std::memory_order_release);
 		}
 
-		element_t await_resume() noexcept {
+		element_t await_resume() noexcept(std::is_same_v<mutex_t, iris_no_mutex_t> && std::is_nothrow_move_constructible_v<element_t>) {
 			std::lock_guard<mutex_t> guard(data_pop_lock);
 			element_t element = std::move(elements.top());
 			elements.pop();
@@ -928,7 +988,7 @@ namespace iris {
 		bool flush_prepared() noexcept {
 			size_t prepared = prepared_count.load(std::memory_order_acquire);
 			while (prepared != 0) {
-				if (prepared_count.compare_exchange_strong(prepared, prepared - 1, std::memory_order_release)) {
+				if (prepared_count.compare_exchange_strong(prepared, prepared - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
 					return true;
 				}
 			}
@@ -940,7 +1000,7 @@ namespace iris {
 		bool flush_waiting() noexcept {
 			size_t waiting = waiting_count.load(std::memory_order_acquire);
 			while (waiting != 0) {
-				if (waiting_count.compare_exchange_strong(waiting, waiting - 1, std::memory_order_release)) {
+				if (waiting_count.compare_exchange_strong(waiting, waiting - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
 					return true;
 				}
 			}
@@ -1010,23 +1070,29 @@ namespace iris {
 		// participant slot.  We bump commit_count directly (no handles[] write
 		// to publish), and trigger complete() if we are the last one.
 		void release(size_t count = 1) noexcept {
+			// Load generation limit BEFORE publishing into commit_count so a
+			// concurrent complete() shrinking max_await_count cannot cause a
+			// second thread to also observe prev + count == current_max.
+			const size_t current_max = max_await_count.load(std::memory_order_acquire);
 			release_await_count.fetch_add(count, std::memory_order_relaxed);
-			IRIS_ASSERT(max_await_count.load(std::memory_order_acquire) >= release_await_count.load(std::memory_order_relaxed));
+			IRIS_ASSERT(current_max >= release_await_count.load(std::memory_order_relaxed));
 			// commit_count uses acq_rel so that the thread eventually firing
 			// complete() acquires all preceding handles[] writes from peers.
 			size_t prev = commit_count.fetch_add(count, std::memory_order_acq_rel);
-			size_t current_max = max_await_count.load(std::memory_order_acquire);
 			if (prev + count == current_max) {
-				complete();
+				complete(current_max);
 			}
 		}
 
 		void await_suspend(std::coroutine_handle<> handle) {
+			// Load generation limit BEFORE publishing into commit_count.
+			const size_t current_max = max_await_count.load(std::memory_order_acquire);
+
 			// Step 1: allocate an index slot.  slot_count is *only* used to
 			// assign indices, never to decide when to fire complete().  This
 			// way the index-allocating fetch_add can be relaxed.
 			size_t index = slot_count.fetch_add(1, std::memory_order_relaxed);
-			IRIS_ASSERT(index < max_await_count.load(std::memory_order_acquire));
+			IRIS_ASSERT(index < current_max);
 
 			if (handle) {
 				handles[index] = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
@@ -1035,13 +1101,11 @@ namespace iris {
 			// Step 2: publish the write to handles[index] before triggering
 			// complete().  The acq_rel fetch_add releases our handles[]
 			// store and acquires every other waiter's store, so the thread
-			// that observes commit_count == max_await_count is guaranteed
-			// to see *all* handles[] entries populated.  max_await_count is
-			// loaded atomically (see the member comment -- the trigger
-			// comparison must not race complete()'s shrink).
+			// that observes commit_count == current_max is guaranteed
+			// to see *all* handles[] entries populated.
 			size_t prev = commit_count.fetch_add(1, std::memory_order_acq_rel);
-			if (prev + 1 == max_await_count.load(std::memory_order_acquire)) {
-				complete();
+			if (prev + 1 == current_max) {
+				complete(current_max);
 			}
 		}
 
@@ -1067,23 +1131,16 @@ namespace iris {
 		}
 
 	protected:
-		void complete() {
-			size_t old = commit_count.exchange(0, std::memory_order_release);
-			IRIS_ASSERT(old == max_await_count.load(std::memory_order_acquire));
-			slot_count.store(0, std::memory_order_relaxed);
-
-			size_t last_max_await_count = max_await_count.load(std::memory_order_relaxed);
-			max_await_count.store(last_max_await_count - release_await_count.exchange(0, std::memory_order_relaxed), std::memory_order_release);
-
-			// notify all coroutines
-			if (callback) {
-				callback(*this);
-			}
-
-			snapshot.clear();
+		void complete(size_t last_max_await_count) {
+			// Extract and clear all handles into a stack-local vector BEFORE
+			// resetting counters or invoking callback/resuming waiters, so
+			// neither the next generation nor a waiter destroying *this can
+			// race with handles[] or touch *this after dispatch begins.
+			std::vector<info_t> local_snapshot;
+			local_snapshot.reserve(last_max_await_count);
 			for (size_t i = 0; i < last_max_await_count; i++) {
 				if (handles[i].handle != std::coroutine_handle<>()) {
-					snapshot.push_back(handles[i]);
+					local_snapshot.push_back(std::move(handles[i]));
 				}
 				handles[i].handle = std::coroutine_handle<>();
 				if constexpr (!std::is_same_v<warp_t, void>) {
@@ -1091,11 +1148,22 @@ namespace iris {
 				}
 			}
 
-			for (auto&& info : snapshot) {
-				iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(info));
+			size_t old = commit_count.exchange(0, std::memory_order_release);
+			IRIS_ASSERT(old == last_max_await_count);
+			(void)old;
+			slot_count.store(0, std::memory_order_relaxed);
+			max_await_count.store(last_max_await_count - release_await_count.exchange(0, std::memory_order_relaxed), std::memory_order_release);
+
+			// notify callback before releasing waiters (may update value / reset)
+			if (callback) {
+				callback(*this);
 			}
 
-			snapshot.clear();
+			// Snapshot worker reference before dispatching; touch nothing on `this` afterwards.
+			async_worker_t& worker = this->async_worker;
+			for (auto&& info : local_snapshot) {
+				iris_sync_t<warp_t, async_worker_t>::dispatch_on(worker, std::move(info));
+			}
 		}
 
 	protected:
@@ -1114,9 +1182,9 @@ namespace iris {
 	};
 
 	// specify warp_t = void for warp-ignored dispatch
-	template <typename warp_t, typename async_worker_t>
-	auto iris_barrier(async_worker_t& worker, size_t max_await_count_count) {
-		return iris_barrier_t<warp_t, async_worker_t>(worker, max_await_count_count);
+	template <typename warp_t, typename value_t = bool, typename async_worker_t = typename warp_t::async_worker_t>
+	auto iris_barrier(async_worker_t& worker, size_t max_await_count_count, value_t init_value = value_t()) {
+		return iris_barrier_t<warp_t, value_t, async_worker_t>(worker, max_await_count_count, init_value);
 	}
 
 	// listen specified task completes
@@ -1127,19 +1195,23 @@ namespace iris {
 		using routine_handle_t = typename async_dispatcher_t::routine_handle_t;
 
 		explicit iris_coroutine_dispatch_t(async_dispatcher_t& disp) : iris_sync_t<warp_t, async_worker_t>(disp.get_async_worker()), dispatcher(disp) {
-			warp_t* warp = nullptr;
 			if constexpr (!std::is_same_v<warp_t, void>) {
-				warp = warp_t::get_current();
+				info.warp = warp_t::get_current();
 			}
 
-			info.warp = warp;
 			info.coro_identifier = IRIS_PROFILE_COROUTINE_CURRENT();
-			routine = dispatcher.allocate(warp, [this](const async_dispatcher_t::routine_handle_t& routine) {
-				iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(info));
+			routine = dispatcher.allocate(nullptr, [this](const typename async_dispatcher_t::routine_handle_t&) {
+				if (info.handle) {
+					iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(info));
+				}
 			});
 		}
 
-		~iris_coroutine_dispatch_t() noexcept {}
+		~iris_coroutine_dispatch_t() noexcept {
+			if (routine) {
+				dispatcher.dispatch(std::move(routine));
+			}
+		}
 
 		template <typename... args_t>
 		iris_coroutine_dispatch_t(async_dispatcher_t& disp, routine_handle_t&& first, args_t&&... args) : iris_coroutine_dispatch_t(disp, std::forward<args_t>(args)...) {
@@ -1157,8 +1229,6 @@ namespace iris {
 
 			if constexpr (!std::is_same_v<warp_t, void>) {
 				IRIS_ASSERT(info.warp == warp_t::get_current());
-			} else {
-				IRIS_ASSERT(info.warp == nullptr);
 			}
 
 			dispatcher.dispatch(std::move(routine));
@@ -1245,6 +1315,9 @@ namespace iris {
 			}
 
 			void merge(resource_t&& rhs) noexcept {
+				if (this == &rhs || rhs.host == nullptr) {
+					return;
+				}
 				if (host == nullptr) {
 					*this = std::move(rhs);
 				} else {
@@ -1299,57 +1372,77 @@ namespace iris {
 		};
 
 		struct awaitable_t {
-			awaitable_t(iris_quota_queue_t& q, const amount_t& m, bool r) noexcept : host(q), amount(m), ready(r) {}
+			awaitable_t(iris_quota_queue_t& q, const amount_t& m) noexcept : host(q), amount(m), acquired(false) {}
+			awaitable_t(const awaitable_t&) = delete;
+			awaitable_t& operator = (const awaitable_t&) = delete;
+			awaitable_t(awaitable_t&& rhs) noexcept : host(rhs.host), amount(rhs.amount), acquired(std::exchange(rhs.acquired, false)) {}
+			awaitable_t& operator = (awaitable_t&&) = delete;
 
-			bool await_ready() const noexcept {
-				return ready;
+			~awaitable_t() noexcept {
+				if (acquired) {
+					host.release(amount);
+				}
 			}
 
-			void await_suspend(std::coroutine_handle<> handle) {
+			bool await_ready() {
+				if (host.try_acquire_locked(amount)) {
+					acquired = true;
+					return true;
+				}
+				return false;
+			}
+
+			bool await_suspend(std::coroutine_handle<> handle) {
 				info_t info = iris_sync_t<warp_t, async_worker_t>::capture_info(std::move(handle));
-				host.acquire_queued(std::move(info), amount);
+				if (host.acquire_queued(std::move(info), amount)) {
+					return true; // queued; release() will acquire on our behalf before resuming
+				}
+				acquired = true;
+				return false;
 			}
 
 			resource_t await_resume() noexcept {
+				acquired = false;
 				return resource_t(host, amount);
 			}
 
 		protected:
 			iris_quota_queue_t& host;
 			amount_t amount;
-			bool ready;
+			bool acquired;
 		};
 
-		awaitable_t guard(const amount_t& amount) {
-			return awaitable_t(*this, amount, quota.acquire(amount));
+		awaitable_t guard(const amount_t& amount) noexcept {
+			return awaitable_t(*this, amount);
 		}
 
 		bool acquire(const amount_t& amount) {
-			return quota.acquire(amount);
+			return try_acquire_locked(amount);
 		}
 
 		void release(const amount_t& amount) {
-			quota.release(std::move(amount));
+			// Serialize quota mutations and waiter wakeups under `lock` so
+			// multi-dimensional rollback in iris_quota_t::acquire() cannot
+			// cause a lost wakeup against release().
+			std::vector<info_t> ready_handles;
+			do {
+				std::lock_guard<std::mutex> guard(lock);
+				quota.release(amount);
 
-			// Walk pending waiters and wake the next one whose request can
-			// be satisfied.  Must hold the same lock used by acquire_queued()
-			// so we cannot miss a waiter that is in the middle of pushing.
-			while (true) {
-				std::unique_lock<std::mutex> guard(lock);
-				if (handles.empty()) {
-					break;
+				while (!handles.empty()) {
+					auto& top = handles.top();
+					if (quota.acquire(top.second)) {
+						ready_handles.emplace_back(std::move(top.first));
+						handles.pop();
+					} else {
+						break;
+					}
 				}
+			} while (false);
 
-				auto& top = handles.top();
-				if (quota.acquire(top.second)) {
-					info_t h = std::move(top.first);
-					handles.pop();
-					guard.unlock();
-
-					iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(h));
-				} else {
-					break;
-				}
+			async_worker_t& worker = this->async_worker;
+			for (auto&& h : ready_handles) {
+				iris_sync_t<warp_t, async_worker_t>::dispatch_on(worker, std::move(h));
 			}
 		}
 
@@ -1358,23 +1451,20 @@ namespace iris {
 		}
 
 	protected:
-		// Push a waiter into the queue using double-checked locking against
-		// release().  Without the re-try inside the lock, the following
-		// interleaving would leak a wakeup:
-		//   T1 (consumer): quota.acquire() fails in awaitable_t ctor
-		//   T2 (releaser): release() grabs lock, sees handles empty, exits
-		//   T1 (consumer): pushes handle -- never woken
-		void acquire_queued(info_t&& info, const amount_t& amount) {
-			std::unique_lock<std::mutex> guard(lock);
-			// retry: another thread may have released enough quota between
-			// the initial guard() probe and our reaching this point.
-			if (quota.acquire(amount)) {
-				guard.unlock();
-				iris_sync_t<warp_t, async_worker_t>::dispatch(std::move(info));
-				return;
+		bool try_acquire_locked(const amount_t& amount) {
+			std::lock_guard<std::mutex> guard(lock);
+			return handles.empty() && quota.acquire(amount);
+		}
+
+		// Returns true if parked in `handles`, false if acquired immediately.
+		bool acquire_queued(info_t&& info, const amount_t& amount) {
+			std::lock_guard<std::mutex> guard(lock);
+			if (handles.empty() && quota.acquire(amount)) {
+				return false;
 			}
 
 			handles.push(std::make_pair(std::move(info), amount));
+			return true;
 		}
 
 	protected:

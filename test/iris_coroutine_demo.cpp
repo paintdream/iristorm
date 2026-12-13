@@ -1425,6 +1425,153 @@ static void test_barrier_frame_lifetime() {
 	worker.join();
 }
 
+// Regression suite for P0/P1 fixes in iris_coroutine.h:
+// 1. co_await std::move(ref_param) standalone awaiter lifetime (no UAF)
+// 2. Async co_await destroys child locals BEFORE resuming parent
+// 3. iris_switch(nullptr, &w, false, true), target == other, parallel switch
+// 4. iris_barrier() factory + concurrent release
+// 5. iris_quota_queue_t unawaited guard() RAII release + merge(empty/self) + 2D rollback
+// 6. iris_coroutine_dispatch_t unawaited destructor dispatches cleanly
+static iris_coroutine_t<int> async_child_with_local(warp_t& w, bool& child_local_alive) {
+	struct local_guard_t {
+		bool& flag;
+		explicit local_guard_t(bool& f) : flag(f) { flag = true; }
+		~local_guard_t() { flag = false; }
+	} guard(child_local_alive);
+
+	co_await iris_switch(&w);
+	co_return 77;
+}
+
+static iris_coroutine_t<int> forward_move_ref_param(iris_coroutine_t<int>& ref_coro) {
+	int v = co_await std::move(ref_coro);
+	co_return v + 1;
+}
+
+static void test_coroutine_p0_regressions() {
+	// 1 & 2: standalone awaiter on std::move(ref_param) + async child local destruction before parent resumes
+	{
+		worker_t worker(2);
+		worker.start();
+		warp_t w1(worker);
+		warp_t w2(worker);
+
+		std::atomic<bool> done{ false };
+		bool child_alive_in_parent = true;
+		int final_val = 0;
+
+		auto runner = [&]() -> coroutine_t {
+			bool child_alive = false;
+			auto child = async_child_with_local(w2, child_alive);
+			int res = co_await forward_move_ref_param(child);
+			child_alive_in_parent = child_alive; // child local MUST already be destroyed!
+			final_val = res;
+			done.store(true, std::memory_order_release);
+		};
+		runner().run();
+
+		while (!done.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		if (child_alive_in_parent || final_val != 78) {
+			worker.terminate();
+			worker.join();
+			throw std::runtime_error("async child local lifetime or standalone awaiter failed");
+		}
+
+		// 3: iris_switch edge cases (nullptr + parallel_other, target == other, parallel_target)
+		std::atomic<bool> sw_done{ false };
+		auto sw_flow = [&]() -> coroutine_t {
+			co_await iris_switch(&w1);
+			co_await iris_switch(&w1, &w1, true, false); // normalized target == other
+			co_await iris_switch<warp_t>(nullptr, &w2, false, true); // target == nullptr swapped with parallel_other
+			co_await iris_switch(&w1, &w2, true, true); // both parallel
+			co_await iris_switch<warp_t>(nullptr);
+			sw_done.store(true, std::memory_order_release);
+		};
+		sw_flow().run();
+
+		while (!sw_done.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+
+		// 4: iris_barrier() factory compiles and handles release()
+		{
+			auto bar = iris_barrier<warp_t>(worker, 2);
+			std::atomic<int> arrived{ 0 };
+			auto waiter = [&]() -> coroutine_t {
+				co_await bar;
+				arrived.fetch_add(1, std::memory_order_release);
+			};
+			waiter().run();
+			bar.release(); // shrink from 2 to 1 -> wakes the single waiter
+			while (arrived.load(std::memory_order_acquire) != 1) {
+				std::this_thread::yield();
+			}
+		}
+
+		// 5: iris_quota_queue_t unawaited guard + merge(empty/self) + 2D acquire
+		{
+			using quota_t = iris_quota_t<size_t, 2>;
+			using qq_t = iris_quota_queue_t<quota_t, warp_t>;
+			quota_t quota({ 4u, 4u });
+			qq_t qq(worker, quota);
+			{
+				auto unawaited = qq.guard({ 3u, 3u }); // destroyed without co_await: must not leak quota
+				(void)unawaited;
+			}
+			std::atomic<bool> qq_done{ false };
+			auto qq_flow = [&]() -> coroutine_t {
+				auto r1 = co_await qq.guard({ 2u, 2u });
+				auto r2 = co_await qq.guard({ 2u, 2u });
+				r1.merge(std::move(r1)); // self-merge safe
+				qq_t::resource_t empty_res;
+				r1.merge(std::move(empty_res)); // merge empty safe
+				r1.merge(std::move(r2));
+				if (r1.get_amount()[0] != 4u || r1.get_amount()[1] != 4u) {
+					throw std::runtime_error("quota merge mismatch");
+				}
+				qq_done.store(true, std::memory_order_release);
+			};
+			qq_flow().run();
+			while (!qq_done.load(std::memory_order_acquire)) {
+				std::this_thread::yield();
+			}
+			// All 4,4 must be returned now
+			if (quota.get()[0] != 4u || quota.get()[1] != 4u) {
+				worker.terminate();
+				worker.join();
+				throw std::runtime_error("quota leaked after unawaited guard or merge");
+			}
+		}
+
+		// 6: iris_coroutine_dispatch_t unawaited destructor dispatches pending routine
+		{
+			struct mini_disp_t : iris_dispatcher_t<warp_t, mini_disp_t> {
+				mini_disp_t(worker_t& w, std::atomic<bool>& d) : iris_dispatcher_t<warp_t, mini_disp_t>(w), done(d) {}
+				void dispatcher_complete() { done.store(true, std::memory_order_release); }
+				using routine_handle_t = iris_dispatcher_t<warp_t, mini_disp_t>::routine_handle_t;
+				void dispatcher_enter_execute(const routine_handle_t&) {}
+				void dispatcher_leave_execute(const routine_handle_t&) {}
+				std::atomic<bool>& done;
+			};
+			std::atomic<bool> disp_done{ false };
+			mini_disp_t disp(worker, disp_done);
+			{
+				auto h = disp.allocate(&w1, [](const auto&) {});
+				auto unawaited_dispatch = iris_coroutine_dispatch(disp, std::move(h));
+				(void)unawaited_dispatch; // destructor must dispatch h so dispatcher completes
+			}
+			while (!disp_done.load(std::memory_order_acquire)) {
+				std::this_thread::yield();
+			}
+		}
+
+		worker.terminate();
+		worker.join();
+	}
+}
+
 int main() {
 	int failures = run_demo_checks() == 0 ? 0 : 1;
 
@@ -1452,6 +1599,7 @@ int main() {
 	if (!run_with_timeout("warp interrupt drain", stress_timeout, test_warp_interrupt_drain)) failures++;
 	if (!run_with_timeout("warp concurrent post", stress_timeout, test_warp_concurrent_post_interrupt)) failures++;
 	if (!run_with_timeout("event reset/notify", stress_timeout, test_event_cycle)) failures++;
+	if (!run_with_timeout("coroutine p0/p1 regressions", short_timeout, test_coroutine_p0_regressions)) failures++;
 
 	printf("\n==== %d failure(s) ====\n", failures);
 	// std::exit is intentionally not called so detached watchdog threads
