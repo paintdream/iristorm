@@ -31,6 +31,7 @@ SOFTWARE.
 
 #include "iris_common.h"
 #include <array>
+#include <memory>
 #include <optional>
 #include <queue>
 
@@ -212,19 +213,24 @@ namespace iris {
 			return iris_lua_t::syserror(state, category, format, std::forward<args_t>(args)...);
 		}
 
+		// safe error message extraction that never triggers lua_atpanic on non-string error objects
+		static const char* safe_error_string(lua_State* L, int index) noexcept {
+			return lua_type(L, index) == LUA_TSTRING ? lua_tostring(L, index) : "(non-string error)";
+		}
+
 		// raw access to global table without triggering metamethods
-		static void raw_getglobal(lua_State* L, const char* name) {
+		static void raw_getglobal(lua_State* L, std::string_view name) {
 #if LUA_VERSION_NUM >= 502
 			lua_pushglobaltable(L);
 #else
 			lua_pushvalue(L, LUA_GLOBALSINDEX);
 #endif
-			lua_pushstring(L, name);
+			lua_pushlstring(L, name.data() != nullptr ? name.data() : "", name.size());
 			lua_rawget(L, -2);
 			lua_remove(L, -2);
 		}
 
-		static void raw_setglobal(lua_State* L, const char* name) {
+		static void raw_setglobal(lua_State* L, std::string_view name) {
 			// assumes value is on top of stack
 #if LUA_VERSION_NUM >= 502
 			lua_pushglobaltable(L);
@@ -232,14 +238,14 @@ namespace iris {
 			lua_pushvalue(L, LUA_GLOBALSINDEX);
 #endif
 			lua_insert(L, -2);
-			lua_pushstring(L, name);
+			lua_pushlstring(L, name.data() != nullptr ? name.data() : "", name.size());
 			lua_insert(L, -2);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
 		}
 
-		static void raw_getregistry(lua_State* L, const char* name) {
-			lua_pushstring(L, name);
+		static void raw_getregistry(lua_State* L, std::string_view name) {
+			lua_pushlstring(L, name.data() != nullptr ? name.data() : "", name.size());
 			lua_rawget(L, LUA_REGISTRYINDEX);
 		}
 
@@ -485,7 +491,7 @@ namespace iris {
 
 				push_variable(L, *this);
 				if (lua_istable(L, -1)) {
-					check_matched_member_class_type<ptr, type_t>();
+					check_matched_class_type<ptr, type_t>(L);
 					push_variable(L, std::forward<key_t>(key));
 					push_variable<ptr, type_t>(L);
 					lua_rawset(L, -3);
@@ -508,16 +514,18 @@ namespace iris {
 				stack_guard_t stack_guard(L);
 				push_variable(L, *this);
 
-				lua_pushnil(L);
-				lua_checkstack(L, 4);
-				while (lua_next(L, -2) != 0) {
-					// since we do not allow implicit lua_tostring conversion, so it's safe to extract key without duplicating it
-					if (func(get_variable<key_t>(L, -2), get_variable<ref_index_t>(L, -1))) {
-						lua_pop(L, 1);
-						break;
-					}
+				if (lua_istable(L, -1)) {
+					lua_pushnil(L);
+					lua_checkstack(L, 4);
+					while (lua_next(L, -2) != 0) {
+						// since we do not allow implicit lua_tostring conversion, so it's safe to extract key without duplicating it
+						if (func(get_variable<key_t>(L, -2), get_variable<ref_index_t>(L, -1))) {
+							lua_pop(L, 2);
+							break;
+						}
 
-					lua_pop(L, 1);
+						lua_pop(L, 1);
+					}
 				}
 
 				lua_pop(L, 1);
@@ -526,7 +534,7 @@ namespace iris {
 
 			template <typename ref_index_t, typename key_t, typename func_t>
 			ref_t&& for_each(iris_lua_t lua, func_t&& func) && {
-				static_cast<ref_t*>(this)->for_each(lua, std::forward<func_t>(func));
+				static_cast<ref_t*>(this)->for_each<ref_index_t, key_t>(lua, std::forward<func_t>(func));
 				return std::move(*this);
 			}
 
@@ -591,10 +599,14 @@ namespace iris {
 		// ref_t for custom types
 		template <typename value_t>
 		struct refvalue_t : ref_t {
-			refvalue_t() noexcept : ref_t() {}
+			refvalue_t() noexcept : ref_t(), value{} {}
 			template <typename input_t>
 			refvalue_t(int v = LUA_REFNIL, input_t&& i = input_t()) noexcept : ref_t(v), value(std::forward<input_t>(i)) {}
-			refvalue_t(refvalue_t&& rhs) noexcept : ref_t(std::move(static_cast<ref_t&>(rhs))), value(std::move(rhs.value)) {}
+			refvalue_t(refvalue_t&& rhs) noexcept : ref_t(std::move(static_cast<ref_t&>(rhs))), value(std::move(rhs.value)) {
+				if constexpr (std::is_pointer_v<value_t>) {
+					rhs.value = nullptr;
+				}
+			}
 			refvalue_t(const refvalue_t& rhs) = delete;
 			refvalue_t& operator = (const refvalue_t& rhs) = delete;
 			refvalue_t& operator = (refvalue_t&& rhs) noexcept {
@@ -625,7 +637,7 @@ namespace iris {
 			}
 
 			bool operator == (const refvalue_t& rhs) const noexcept {
-				return value < rhs.value;
+				return value == rhs.value;
 			}
 
 			bool operator < (const refvalue_t& rhs) const noexcept {
@@ -635,7 +647,7 @@ namespace iris {
 			friend struct iris_lua_t;
 
 		protected:
-			value_t value;
+			value_t value{};
 		};
 
 		template <typename type_t>
@@ -715,12 +727,13 @@ namespace iris {
 			}
 
 			shared_ref_t& operator = (const shared_ref_t& rhs) noexcept {
-				if (this != &rhs) {
-					reset();
-					ptr = rhs.ptr;
-					if (ptr != nullptr) {
-						iris_lua_traits_t<type_t>::type::lua_shared_acquire(ptr);
+				if (ptr != rhs.ptr) {
+					type_t* next = rhs.ptr;
+					if (next != nullptr) {
+						iris_lua_traits_t<type_t>::type::lua_shared_acquire(next);
 					}
+					reset();
+					ptr = next;
 				}
 
 				return *this;
@@ -730,12 +743,13 @@ namespace iris {
 			shared_ref_t& operator = (const shared_ref_t<subtype_t>& rhs) noexcept {
 				static_assert(std::is_convertible_v<subtype_t*, type_t*>, "Must be convertible");
 
-				if (this != &rhs) {
-					reset();
-					ptr = rhs.ptr;
-					if (ptr != nullptr) {
-						iris_lua_traits_t<type_t>::type::lua_shared_acquire(ptr);
+				type_t* next = rhs.ptr;
+				if (ptr != next) {
+					if (next != nullptr) {
+						iris_lua_traits_t<type_t>::type::lua_shared_acquire(next);
 					}
+					reset();
+					ptr = next;
 				}
 
 				return *this;
@@ -752,9 +766,10 @@ namespace iris {
 			template <typename subtype_t>
 			shared_ref_t& operator = (shared_ref_t<subtype_t>&& rhs) noexcept {
 				static_assert(std::is_convertible_v<subtype_t*, type_t*>, "Must be convertible");
-				if (this != &rhs) {
+				if (static_cast<const void*>(this) != static_cast<const void*>(&rhs)) {
+					type_t* next = std::exchange(rhs.ptr, nullptr);
 					reset();
-					ptr = std::exchange(rhs.ptr, nullptr);
+					ptr = next;
 				}
 
 				return *this;
@@ -843,7 +858,8 @@ namespace iris {
 
 			static void lua_shared_release(shared_object_t* base_object) {
 				type_t* object = static_cast<type_t*>(base_object);
-				if (object->ref_count.fetch_sub(1, std::memory_order_relaxed) == 1) {
+				if (object->ref_count.fetch_sub(1, std::memory_order_release) == 1) {
+					std::atomic_thread_fence(std::memory_order_acquire);
 					iris_lua_traits_t<type_t>::type::lua_shared_delete(base_object);
 				}
 			}
@@ -893,39 +909,65 @@ namespace iris {
 			std::atomic<uint32_t> ref_count = 0;
 		};
 
+		static void push_shared_local_cache(lua_State* L) {
+			lua_pushliteral(L, "__iris_shared_local_views__");
+			lua_rawget(L, LUA_REGISTRYINDEX);
+			if (!lua_istable(L, -1)) {
+				lua_pop(L, 1);
+				lua_newtable(L);
+				lua_newtable(L);
+				lua_pushliteral(L, "__mode");
+				lua_pushliteral(L, "v");
+				lua_rawset(L, -3);
+				lua_setmetatable(L, -2);
+				lua_pushliteral(L, "__iris_shared_local_views__");
+				lua_pushvalue(L, -2);
+				lua_rawset(L, LUA_REGISTRYINDEX);
+			}
+		}
+
 		template <typename type_t>
 		struct shared_local_object_t : shared_object_t<type_t> {
 			template <typename subtype_t>
 			static int lua_tostack(iris_lua_t lua, subtype_t&& variable) {
-				if (variable.ref) {
-					lua.native_push_variable(variable.ref);
-				} else {
-					lua.template native_push_registry_object_view<type_t>(&variable);
+				lua_State* L = lua.get_state();
+				type_t* obj = const_cast<type_t*>(static_cast<const type_t*>(&variable));
+				push_shared_local_cache(L);
+				lua_pushlightuserdata(L, static_cast<void*>(obj));
+#if LUA_VERSION_NUM <= 502
+				lua_rawget(L, -2);
+				if (lua_type(L, -1) != LUA_TNIL) {
+#else
+				if (lua_rawget(L, -2) != LUA_TNIL) {
+#endif
+					lua_remove(L, -2);
+					return 1;
 				}
 
+				lua_pop(L, 2);
+				lua.template native_push_registry_object_view<type_t>(obj);
 				return 1;
 			}
 
 			template <typename subtype_t>
 			static void lua_view_initialize(iris_lua_t lua, int index, subtype_t** p) {
-				subtype_t* object = *p;
-				if (object->view_count++ == 0) {
-					iris_lua_traits_t<type_t>::type::lua_shared_acquire(iris_lua_traits_t<type_t>::type::lua_view_extract(lua, index, p));
-					object->ref = lua.native_get_variable<iris_lua_t::ref_t>(index);
-				}
+				type_t* obj = iris_lua_traits_t<type_t>::type::lua_view_extract(lua, index, p);
+				iris_lua_traits_t<type_t>::type::lua_shared_acquire(obj);
+
+				lua_State* L = lua.get_state();
+				int abs_index = lua_absindex(L, index);
+				push_shared_local_cache(L);
+				lua_pushlightuserdata(L, static_cast<void*>(obj));
+				lua_pushvalue(L, abs_index);
+				lua_rawset(L, -3);
+				lua_pop(L, 1);
 			}
 
 			template <typename subtype_t>
 			static void lua_view_finalize(iris_lua_t lua, int index, subtype_t** p) {
-				subtype_t* object = *p;
-				if (--object->view_count == 0) {
-					lua.deref(std::move(object->ref));
-					iris_lua_traits_t<type_t>::type::lua_shared_release(iris_lua_traits_t<type_t>::type::lua_view_extract(lua, index, p));
-				}
+				type_t* obj = iris_lua_traits_t<type_t>::type::lua_view_extract(lua, index, p);
+				iris_lua_traits_t<type_t>::type::lua_shared_release(obj);
 			}
-		protected:
-			uint32_t view_count = 0;
-			ref_t ref;
 		};
 
 		struct native_variadic_t {
@@ -1007,8 +1049,9 @@ namespace iris {
 			stack_guard_t stack_guard(L);
 
 			if (luaL_loadbufferx(L, code.data(), code.size(), name, mode) != LUA_OK) {
-				iris_lua_t::systrap(L, "error.load", "iris_lua_t::run() -> load code error: %s\n", luaL_optstring(L, -1, ""));
-				result_error_t ret(luaL_optstring(L, -1, ""));
+				const char* err = safe_error_string(L, -1);
+				iris_lua_t::systrap(L, "error.load", "iris_lua_t::run() -> load code error: %s\n", err);
+				result_error_t ret(err);
 				lua_pop(L, 1);
 
 				return ret;
@@ -1176,14 +1219,24 @@ namespace iris {
 			return reftype_t<type_t>::get_registry(*this);
 		}
 
+		template <typename base_t, typename derived_t, typename = void>
+		struct is_non_virtual_base : std::false_type {};
+
+		template <typename base_t, typename derived_t>
+		struct is_non_virtual_base<base_t, derived_t, iris_void_t<decltype(static_cast<derived_t*>(std::declval<base_t*>()))>> : std::true_type {};
+
 		// build a cast relationship from target_meta to base_meta
 		template <typename meta_base_t, typename meta_target_t>
 		void cast_type(meta_base_t&& base_meta, meta_target_t&& target_meta) {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 			if constexpr (!std::is_same_v<std::remove_reference_t<meta_base_t>, ref_t> && !std::is_same_v<std::remove_reference_t<meta_target_t>, ref_t>) {
-				static_assert(std::is_base_of<typename std::remove_reference_t<meta_base_t>::type_t, typename std::remove_reference_t<meta_target_t>::type_t>::value, "Incompatible type cast!");
+				using base_t = typename std::remove_reference_t<meta_base_t>::type_t;
+				using target_t = typename std::remove_reference_t<meta_target_t>::type_t;
+				static_assert(std::is_base_of<base_t, target_t>::value, "Incompatible type cast!");
+				static_assert(is_non_virtual_base<base_t, target_t>::value, "Virtual base inheritance is not supported by cast_type!");
+				constexpr uintptr_t sentinel = uintptr_t(0x1000);
+				IRIS_ASSERT(reinterpret_cast<uintptr_t>(static_cast<base_t*>(reinterpret_cast<target_t*>(sentinel))) == sentinel);
 			}
-			// IRIS_ASSERT(static_cast<typename std::remove_reference_t<meta_base_t>::type_t*>(reinterpret_cast<typename std::remove_reference_t<meta_target_t>::type_t*>(~size_t(0))) == reinterpret_cast<typename std::remove_reference_t<meta_base_t>::type_t*>(~size_t(0)));
 
 			lua_State* L = state;
 			stack_guard_t guard(L);
@@ -1252,7 +1305,7 @@ namespace iris {
 			}
 
 			static_assert(alignof(type_t) <= alignof(lua_Number), "Too large alignment for object holding.");
-			size_t size = get_lua_sizeof<type_t>(std::forward<args_t>(args)...);
+			size_t size = get_lua_sizeof<type_t>(args...);
 			IRIS_ASSERT(size >= sizeof(type_t));
 
 			type_t* p = reinterpret_cast<type_t*>(lua_newuserdatauv(L, iris_to_alignment(size, size_mask_alignment), get_lua_uservalue_count<type_t>()));
@@ -1351,7 +1404,7 @@ namespace iris {
 					std::string_view view = value;
 					luaL_addlstring(buffer, view.data(), view.size());
 				} else if constexpr (std::is_integral_v<type_t> && sizeof(type_t) > sizeof(char)) {
-					luaL_addlstring(buffer, &value, sizeof(value));
+					luaL_addlstring(buffer, reinterpret_cast<const char*>(&value), sizeof(value));
 				} else {
 					luaL_addchar(buffer, value);
 				}
@@ -1406,7 +1459,6 @@ namespace iris {
 		ref_t make_value() {
 			lua_State* L = state;
 			stack_guard_t guard(L);
-			check_matched_member_class_type<value_t, type_t>();
 			push_variable<value_t, type_t>(L);
 			return ref_t(luaL_ref(L, LUA_REGISTRYINDEX));
 		}
@@ -1451,14 +1503,13 @@ namespace iris {
 			return reflection;
 		}
 
-		// get lua registry table
+		// set lua registry table
 		template <auto ptr, typename type_t = void, typename key_t>
 		reflection_t set_registry(key_t&& key) {
 			auto guard = write_fence();
 			lua_State* L = state;
 			stack_guard_t stack_guard(L);
 
-			check_matched_class_type<ptr, type_t>(L);
 			push_variable(L, std::forward<key_t>(key));
 			reflection_t reflection = push_variable<ptr, type_t>(L);
 			lua_rawset(L, LUA_REGISTRYINDEX);
@@ -1473,7 +1524,7 @@ namespace iris {
 			lua_State* L = state;
 			stack_guard_t stack_guard(L);
 
-			raw_getglobal(L, key.data() == nullptr ? "" : key.data());
+			raw_getglobal(L, key);
 			if (!check_required_parameters<value_t>(L, 0, 0, false, lua_gettop(L), false)) {
 				lua_pop(L, 1);
 				return result_error_t("unable to get variable.");
@@ -1492,7 +1543,7 @@ namespace iris {
 			lua_State* L = state;
 			stack_guard_t stack_guard(L);
 			reflection_t reflection = push_variable(L, std::forward<value_t>(value), std::forward<envs_t>(envs)...);
-			raw_setglobal(L, key.data());
+			raw_setglobal(L, key);
 
 			return reflection;
 		}
@@ -1504,7 +1555,7 @@ namespace iris {
 			lua_State* L = state;
 			stack_guard_t stack_guard(L);
 			reflection_t reflection = push_variable<value_t, type_t>(L, std::forward<envs_t>(envs)...);
-			raw_setglobal(L, key.data());
+			raw_setglobal(L, key);
 
 			return reflection;
 		}
@@ -1539,7 +1590,7 @@ namespace iris {
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-				push_variable(L, std::forward<key_t>(key));
+				push_variable(L, key);
 				push_property_get<ptr, type_t>(L, ptr);
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
@@ -1578,20 +1629,23 @@ namespace iris {
 
 			check_matched_class_type<ptr, type_t>(L);
 
+			constexpr bool has_setter = !std::is_const_v<typename member_object_traits_t<decltype(ptr)>::value> &&
+				std::is_copy_assignable_v<std::remove_const_t<typename member_object_traits_t<decltype(ptr)>::value>>;
+
 			lua_pushliteral(L, "__get");
 			lua_rawget(L, -2);
 			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-			push_variable(L, std::forward<key_t>(key));
+			if constexpr (has_setter) {
+				push_variable(L, key);
+			} else {
+				push_variable(L, std::forward<key_t>(key));
+			}
 			lua_pushcclosure(L, &iris_lua_t::property_proxy_get_proxy<ptr, type_t>, 0);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
 
-			if constexpr (std::is_const_v<typename member_object_traits_t<decltype(ptr)>::value>) {
-				// const members are read-only proxies, no __set entry
-			} else if constexpr (!std::is_copy_assignable_v<std::remove_const_t<typename member_object_traits_t<decltype(ptr)>::value>>) {
-				// move-only containers cannot take whole-container copy assignment, no __set entry either
-			} else {
+			if constexpr (has_setter) {
 				lua_pushliteral(L, "__set");
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
@@ -1622,7 +1676,7 @@ namespace iris {
 			lua_rawget(L, -2);
 			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-			push_variable(L, std::forward<key_t>(key));
+			push_variable(L, key);
 			lua_pushcclosure(L, &iris_lua_t::property_custom_get_proxy<getter, type_t>, 0);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
@@ -1636,7 +1690,7 @@ namespace iris {
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-				push_variable(L, key);
+				push_variable(L, std::forward<key_t>(key));
 				lua_pushcclosure(L, &iris_lua_t::property_custom_set_proxy<setter, type_t>, 0);
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
@@ -1646,7 +1700,7 @@ namespace iris {
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-				push_variable(L, key);
+				push_variable(L, std::forward<key_t>(key));
 				lua_pushcclosure(L, &iris_lua_t::property_readonly_set_proxy, 0);
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
@@ -1691,7 +1745,7 @@ namespace iris {
 				lua_pop(L, 1);
 			}
 
-			push_variable(L, std::forward<key_t>(key));
+			push_variable(L, key);
 			lua_rawget(L, -3);
 
 			if (lua_setupvalue(L, -2, 1) == nullptr) {
@@ -1739,7 +1793,7 @@ namespace iris {
 			push_variable(L, std::forward<value_t>(value));
 
 			if (!lua_isnoneornil(L, -1)) {
-				op(*this);
+				op(iris_lua_t(L));
 				lua_pop(L, 1);
 				return true;
 			} else {
@@ -1876,8 +1930,9 @@ namespace iris {
 			if (lua_pcall(L, param_count, LUA_MULTRET, error_handler) == LUA_OK) {
 				return lua_gettop(L) - top + param_count;
 			} else {
-				iris_lua_t::systrap(L, "error.call", "iris_lua_t::call() -> call function failed! %s\n", luaL_optstring(L, -1, ""));
-				result_error_t ret(luaL_optstring(L, -1, ""));
+				const char* err = safe_error_string(L, -1);
+				iris_lua_t::systrap(L, "error.call", "iris_lua_t::call() -> call function failed! %s\n", err);
+				result_error_t ret(err);
 				lua_pop(L, 1);
 
 				return ret;
@@ -1887,14 +1942,16 @@ namespace iris {
 		static int traceback(lua_State* L) {
 			const char* msg = lua_tostring(L, 1);
 			if (msg == NULL) {  /* is error object not a string? */
-				if (luaL_callmeta(L, 1, "__tostring") &&  /* does it have a metamethod */
-					lua_type(L, -1) == LUA_TSTRING)  /* that produces a string? */
-					return 1;  /* that is the message */
-				else {
-					msg = lua_pushfstring(L, "(error object is a %s value)",
-						luaL_typename(L, 1));
-					lua_replace(L, -2);
+				if (luaL_callmeta(L, 1, "__tostring")) {  /* does it have a metamethod */
+					if (lua_type(L, -1) == LUA_TSTRING) {  /* that produces a string? */
+						return 1;  /* that is the message */
+					}
+					lua_pop(L, 1);
 				}
+
+				msg = lua_pushfstring(L, "(error object is a %s value)",
+					luaL_typename(L, 1));
+				lua_replace(L, 1);
 			}
 
 			lua_getglobal(L, "debug");
@@ -2004,7 +2061,7 @@ namespace iris {
 			lua_rawget(L, -2);
 			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-			push_variable(L, std::forward<key_t>(key));
+			push_variable(L, key);
 			push_property_functor(L, std::forward<getter_t>(getter));
 			lua_pushcclosure(L, &iris_lua_t::property_functor_get_proxy<owner_t, getter_value_t>, 1);
 			lua_rawset(L, -3);
@@ -2015,7 +2072,7 @@ namespace iris {
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-				push_variable(L, key);
+				push_variable(L, std::forward<key_t>(key));
 				push_property_functor(L, std::forward<setter_t>(setter)...);
 				using setter_value_t = remove_cvref_t<std::tuple_element_t<0, std::tuple<setter_t...>>>;
 				lua_pushcclosure(L, &iris_lua_t::property_functor_set_proxy<functor_property_owner_t<setter_value_t>, setter_value_t>, 1);
@@ -2026,7 +2083,7 @@ namespace iris {
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
-				push_variable(L, key);
+				push_variable(L, std::forward<key_t>(key));
 				lua_pushcclosure(L, &iris_lua_t::property_readonly_set_proxy, 0);
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
@@ -2074,8 +2131,8 @@ namespace iris {
 					return {};
 				}
 			} else {
-				// iris_lua_t::systrap(L, "error.resume", "iris_lua_t::call() -> call function failed! %s\n", luaL_optstring(L, -1, ""));
-				result_error_t ret(luaL_optstring(L, -1, ""));
+				// iris_lua_t::systrap(L, "error.resume", "iris_lua_t::call() -> call function failed! %s\n", safe_error_string(L, -1));
+				result_error_t ret(safe_error_string(L, -1));
 				lua_pop(L, 2);
 
 				return ret;
@@ -2212,21 +2269,21 @@ namespace iris {
 							if (!lua_iscfunction(L, index)) {
 								struct str_Writer state;
 								state.init = 0;
-#if LUA_VERSION_NUM >= 505
 								lua_pushvalue(L, index);
 								state.result_stack = lua_gettop(L);
-#endif
 
 #if LUA_VERSION_NUM >= 503
 								if (lua_dump(L, &encode_function_writer, &state, 1) != 0) {
 #else
 								if (lua_dump(L, &encode_function_writer, &state) != 0) {
 #endif
+									lua_pop(L, 1);
 									syserror(L, "error.encode", "iris_lua_t::encode() -> Unable to dump function!\n");
 								}
 
 #if LUA_VERSION_NUM <= 504
 								luaL_pushresult(&state.B);
+								lua_replace(L, state.result_stack);
 #endif
 								size_t len;
 								const char* s = lua_tolstring(L, -1, &len);
@@ -2311,6 +2368,10 @@ namespace iris {
 			lua_Integer offset = from - origin;
 			uint8_t type = decode_variable<uint8_t>(L, from, to);
 			switch (type) {
+				case static_cast<uint8_t>(LUA_TNONE):
+				{
+					return LUA_TNONE;
+				}
 				case LUA_TNIL:
 				{
 					lua_pushnil(L);
@@ -2353,12 +2414,17 @@ namespace iris {
 						lua_checkstack(L, 4);
 						while (true) {
 							// kv pair
-							if (decode_internal(L, from, to, decoder, recursion_index, origin) == LUA_TNIL) {
+							int key_type = decode_internal(L, from, to, decoder, recursion_index, origin);
+							if (key_type == LUA_TNIL) {
 								lua_pop(L, 1);
 								break;
+							} else if (key_type == LUA_TNONE) {
+								syserror(L, "error.decode", "iris_lua_t::decode() -> Unexpected LUA_TNONE table key!\n");
 							}
 
-							decode_internal(L, from, to, decoder, recursion_index, origin);
+							if (decode_internal(L, from, to, decoder, recursion_index, origin) == LUA_TNONE) {
+								syserror(L, "error.decode", "iris_lua_t::decode() -> Unexpected LUA_TNONE table value!\n");
+							}
 							lua_rawset(L, -3);
 						}
 					} else {
@@ -2375,6 +2441,9 @@ namespace iris {
 					if (!decoder(iris_lua_t(L), from, to, type)) {
 						if (type == LUA_TFUNCTION) {
 							lua_Integer len = decode_variable<lua_Integer>(L, from, to);
+							if (len < 0 || len > to - from) {
+								syserror(L, "error.decode", "iris_lua_t::decode() -> Decode stream error!\n");
+							}
 							if (luaL_loadbuffer(L, from, static_cast<size_t>(len), "=(decode)") != LUA_OK) {
 								syserror(L, "error.decode", "iris_lua_t::decode() -> Unable to decode function!\n");
 							}
@@ -2410,6 +2479,12 @@ namespace iris {
 					if (lua_isnil(L, -1)) {
 						syserror(L, "error.decode", "iris_lua_t::decode() -> Decode stream error!\n");
 					}
+					break;
+				}
+				default:
+				{
+					syserror(L, "error.decode", "iris_lua_t::decode() -> Unknown type tag %d!\n", static_cast<int>(type));
+					break;
 				}
 			}
 
@@ -2441,8 +2516,8 @@ namespace iris {
 		// Non-registrar types keep their existing by-value conversion (e.g. const int& -> int).
 		template <typename type_t>
 		using cast_arg_type_t = std::conditional_t<
-			has_lua_registar<remove_cvref_t<type_t>>::value && !std::is_const_v<std::remove_reference_t<type_t>>,
-			std::conditional_t<std::is_lvalue_reference_v<type_t>, remove_cvref_t<type_t>&, remove_cvref_t<type_t>>,
+			has_lua_registar<remove_cvref_t<type_t>>::value && std::is_lvalue_reference_v<type_t>,
+			type_t,
 			remove_cvref_t<type_t>>;
 		
 		// wrap a member function with normal function
@@ -2503,7 +2578,63 @@ namespace iris {
 		}
 
 		template <typename type_t>
+		static bool check_userdata_type(lua_State* L, int index) noexcept {
+			if (lua_type(L, index) != LUA_TUSERDATA || !lua_getmetatable(L, index)) {
+				return false;
+			}
+
+			void* object_hash = nullptr;
+			void* type_hash = reinterpret_cast<void*>(get_hash<remove_cvref_t<type_t>>());
+
+			while (true) {
+				lua_pushliteral(L, "__typeid");
+#if LUA_VERSION_NUM <= 502
+				lua_rawget(L, -2);
+				if (lua_type(L, -1) == LUA_TNIL) {
+#else
+				if (lua_rawget(L, -2) == LUA_TNIL) {
+#endif
+					lua_pop(L, 2);
+					return false;
+				}
+
+				object_hash = lua_touserdata(L, -1);
+				if constexpr (!std::is_final_v<remove_cvref_t<type_t>>) {
+					if (object_hash != type_hash) {
+						lua_pop(L, 1);
+						if (lua_getmetatable(L, -1)) {
+							lua_pushliteral(L, "__index");
+							lua_rawget(L, -2);
+							lua_replace(L, -3);
+							lua_pop(L, 1);
+							if (!lua_istable(L, -1)) {
+								lua_pop(L, 1);
+								return false;
+							}
+						} else {
+							lua_pop(L, 1);
+							return false;
+						}
+					} else {
+						break;
+					}
+				} else {
+					break;
+				}
+			}
+
+			bool matched = (object_hash == type_hash);
+			lua_pop(L, 2);
+			return matched;
+		}
+
+		template <typename type_t>
 		static int equal_stub(lua_State* L) noexcept {
+			if (!check_userdata_type<type_t>(L, 1) || !check_userdata_type<type_t>(L, 2)) {
+				lua_pushboolean(L, 0);
+				return 1;
+			}
+
 			lua_pushboolean(L, extract_object_ptr<type_t>(L, 1) == extract_object_ptr<type_t>(L, 2));
 			return 1;
 		}
@@ -2655,9 +2786,9 @@ namespace iris {
 			}
 
 			if constexpr (iris_is_coroutine<return_t>::value) {
-				lua_pushcclosure(L, &iris_lua_t::function_coroutine_proxy<function, return_t, sizeof...(envs), use_this, args_t...>, sizeof...(envs) == 0 ? 0 : sizeof...(envs) + 1);
+				lua_pushcclosure(L, &iris_lua_t::function_coroutine_proxy<function, return_t, sizeof...(envs), use_this, 0, args_t...>, sizeof...(envs) == 0 ? 0 : sizeof...(envs) + 1);
 			} else {
-				lua_pushcclosure(L, &iris_lua_t::function_proxy<function, return_t, sizeof...(envs), use_this, args_t...>, sizeof...(envs) == 0 ? 0 : sizeof...(envs) + 1);
+				lua_pushcclosure(L, &iris_lua_t::function_proxy<function, return_t, sizeof...(envs), use_this, 0, args_t...>, sizeof...(envs) == 0 ? 0 : sizeof...(envs) + 1);
 			}
 
 			return &IRIS_LUA_REFLECTION<function, return_t, args_t...>;
@@ -2667,13 +2798,14 @@ namespace iris {
 		static reflection_t push_functor_internal(lua_State* L, object_t&& object, envs_t&&... envs) {
 			stack_guard_t guard(L, 1);
 
+			static_assert(alignof(type_t) <= alignof(lua_Number), "Too large alignment for functor holding.");
 			lua_pushnil(L);
 
 			type_t* ptr = reinterpret_cast<type_t*>(lua_newuserdatauv(L, iris_to_alignment(sizeof(type_t), size_mask_alignment), 0));
 			new (ptr) type_t(std::forward<object_t>(object));
 			static_assert(std::is_reference_v<object_t>, "Must be a reference!");
 
-			if constexpr (!std::is_trivially_destructible_v<object_t>) {
+			if constexpr (!std::is_trivially_destructible_v<type_t>) {
 				lua_newtable(L);
 				make_uniform_meta_internal<type_t>(L);
 				lua_setmetatable(L, -2);
@@ -2685,9 +2817,9 @@ namespace iris {
 			}
 
 			if constexpr (iris_is_coroutine<return_t>::value) {
-				lua_pushcclosure(L, &iris_lua_t::function_coroutine_proxy<function, return_t, 0, false, iris_lua_t, args_t...>, 2 + sizeof...(envs));
+				lua_pushcclosure(L, &iris_lua_t::function_coroutine_proxy<function, return_t, sizeof...(envs), false, 1, iris_lua_t, args_t...>, 2 + sizeof...(envs));
 			} else {
-				lua_pushcclosure(L, &iris_lua_t::function_proxy<function, return_t, 0, false, iris_lua_t, args_t...>, 2 + sizeof...(envs));
+				lua_pushcclosure(L, &iris_lua_t::function_proxy<function, return_t, sizeof...(envs), false, 1, iris_lua_t, args_t...>, 2 + sizeof...(envs));
 			}
 
 			return &IRIS_LUA_REFLECTION<function, return_t, args_t...>;
@@ -2839,6 +2971,18 @@ namespace iris {
 		// will be called as __gc triggerred
 		template <typename type_t>
 		static int delete_object(lua_State* L) {
+			if (lua_type(L, 1) != LUA_TUSERDATA || !lua_getmetatable(L, 1)) {
+				return 0;
+			}
+
+			lua_pushliteral(L, "__gc");
+			lua_rawget(L, -2);
+			bool matched = (lua_tocfunction(L, -1) == &iris_lua_t::delete_object<type_t>);
+			lua_pop(L, 2);
+			if (!matched) {
+				return 0;
+			}
+
 			if (lua_rawlen(L, 1) & size_mask_view) {
 				// call lua_view_finalize if needed
 				if constexpr (has_lua_view_finalize<type_t>::value) {
@@ -2846,17 +2990,20 @@ namespace iris {
 				}
 			} else {
 				type_t* p = reinterpret_cast<type_t*>(lua_touserdata(L, 1));
+				if (p != nullptr) {
+					// call lua_finalize if needed
+					if constexpr (has_lua_finalize<type_t>::value) {
+						iris_lua_traits_t<type_t>::type::lua_finalize(iris_lua_t(L), 1, p);
+					}
 
-				// call lua_finalize if needed
-				if constexpr (has_lua_finalize<type_t>::value) {
-					iris_lua_traits_t<type_t>::type::lua_finalize(iris_lua_t(L), 1, p);
+					// do not free the memory (let lua gc it), just call the destructor
+					p->~type_t();
 				}
-
-				IRIS_ASSERT(p != nullptr);
-				// do not free the memory (let lua gc it), just call the destructor
-				p->~type_t();
 			}
 
+			// detach metatable so manual __gc(obj) or resurrection cannot double-destroy
+			lua_pushnil(L);
+			lua_setmetatable(L, 1);
 			return 0;
 		}
 
@@ -2912,7 +3059,7 @@ namespace iris {
 		template <auto ptr, typename return_t, typename type_t, int env_count, typename... args_t>
 		static int new_object(lua_State* L) {
 			if constexpr (sizeof...(args_t) > 0) {
-				check_required_parameters<std::remove_reference_t<args_t>...>(L, env_count, 0, false, 1, true);
+				check_required_parameters<args_t...>(L, env_count, 0, false, 1, true);
 			}
 
 			static_assert(alignof(type_t) <= alignof(lua_Number), "Too large alignment for object holding.");
@@ -2967,13 +3114,12 @@ namespace iris {
 
 						return 1;
 					} else {
-						lua_pop(L, 1);
 						lua_pushstring(L, "Create shared object failed.");
 					}
 				}
 			} while (false);
 
-			return syserror(L, "error.new", "iris_lua_t::new_object() -> Unable to create object of type %s. %s\n", get_lua_name<type_t>(), luaL_optstring(L, -1, ""));
+			return syserror(L, "error.new", "iris_lua_t::new_object() -> Unable to create object of type %s. %s\n", get_lua_name<type_t>(), safe_error_string(L, -1));
 		}
 
 		// get multiple variables from a lua table and pack them into a tuple/pair 
@@ -3097,54 +3243,9 @@ namespace iris {
 				return result;
 			} else if constexpr (std::is_pointer_v<value_t>) {
 				if constexpr (!skip_checks) {
-					// try to extract object
-					if (!lua_getmetatable(L, index)) {
+					if (!check_userdata_type<std::remove_pointer_t<value_t>>(L, index)) {
 						return value_t();
 					}
-
-					void* object_hash = nullptr;
-					void* type_hash = reinterpret_cast<void*>(get_hash<remove_cvref_t<std::remove_pointer_t<value_t>>>());
-
-					while (true) {
-						lua_pushliteral(L, "__typeid");
-#if LUA_VERSION_NUM <= 502
-						lua_rawget(L, -2);
-						if (lua_type(L, -1) == LUA_TNIL) {
-#else
-						if (lua_rawget(L, -2) == LUA_TNIL) {
-#endif
-							lua_pop(L, 2);
-							return value_t();
-						}
-
-						// returns empty if hashes are not equal!
-						object_hash = lua_touserdata(L, -1);
-						if constexpr (!std::is_final_v<value_t>) {
-							if (object_hash != type_hash) {
-								lua_pop(L, 1);
-								if (lua_getmetatable(L, -1)) {
-									lua_pushliteral(L, "__index");
-									lua_rawget(L, -2);
-									lua_replace(L, -3);
-									lua_pop(L, 1);
-								} else {
-									lua_pop(L, 1);
-									return value_t();
-								}
-							} else {
-								break;
-							}
-						} else {
-							break;
-						}
-					}
-
-					if (object_hash != type_hash) {
-						lua_pop(L, 2);
-						return value_t();
-					}
-
-					lua_pop(L, 2);
 				}
 
 				return extract_object_ptr<remove_cvref_t<std::remove_pointer_t<value_t>>>(L, index);
@@ -3153,12 +3254,12 @@ namespace iris {
 			} else if constexpr (std::is_reference_v<type_t> && !std::is_rvalue_reference_v<type_t>) {
 				// returning existing reference from internal storage
 				// must check before calling this
-				return *get_variable<std::remove_reference_t<type_t>*>(L, index);
+				return *get_variable<std::remove_reference_t<type_t>*, skip_checks>(L, index);
 			} else if constexpr (has_lua_registar<value_t>::value) {
 				// registered types are reference-managed objects with no lua_fromstack;
 				// when one is requested by value, move it out of the referenced object so
 				// that only a move constructor is required (not a copy constructor)
-				return std::move(*get_variable<value_t*>(L, index));
+				return std::move(*get_variable<value_t*, skip_checks>(L, index));
 			} else {
 				// by default, force iris_lua_traits_t
 				return iris_lua_traits_t<value_t>::type::lua_fromstack(iris_lua_t(L), index);
@@ -3179,12 +3280,12 @@ namespace iris {
 
 		// invoke a C++ function from lua stack
 		template <typename function_t, int index, typename return_t, typename tuple_t, typename... params_t>
-		static int function_invoke(lua_State* L, const function_t& function, int env_count, bool use_this, int stack_index, params_t&&... params) {
+		static int function_invoke(lua_State* L, const function_t& function, int env_count, int up_base, bool use_this, int stack_index, params_t&&... params) {
 			if constexpr (index < std::tuple_size_v<tuple_t>) {
 				if constexpr (std::is_same_v<iris_lua_t, remove_cvref_t<std::tuple_element_t<index, tuple_t>>>) {
-					return function_invoke<function_t, index + 1, return_t, tuple_t>(L, function, env_count, use_this, stack_index, std::forward<params_t>(params)..., iris_lua_t(L));
+					return function_invoke<function_t, index + 1, return_t, tuple_t>(L, function, env_count, up_base, use_this, stack_index, std::forward<params_t>(params)..., iris_lua_t(L));
 				} else {
-					return function_invoke<function_t, index + 1, return_t, tuple_t>(L, function, env_count, use_this, stack_index + 1, std::forward<params_t>(params)..., get_variable<std::tuple_element_t<index, tuple_t>, true>(L, get_var_index(env_count, 0, use_this, stack_index).first));
+					return function_invoke<function_t, index + 1, return_t, tuple_t>(L, function, env_count, up_base, use_this, stack_index + 1, std::forward<params_t>(params)..., get_variable<std::tuple_element_t<index, tuple_t>, true>(L, get_var_index(env_count, up_base, use_this, stack_index).first));
 				}
 			} else {
 				IRIS_PROFILE_SCOPE(__FUNCTION__);
@@ -3272,9 +3373,9 @@ namespace iris {
 			} else if constexpr (std::is_same_v<value_t, iris_lua_t>) {
 				// do not check
 			} else if constexpr (std::is_same_v<value_t, char*> || std::is_same_v<value_t, const char*>) {
-				check_result = lua_isstring(L, var_index);
+				check_result = (lua_type(L, var_index) == LUA_TSTRING);
 			} else if constexpr (std::is_same_v<value_t, std::string_view> || std::is_same_v<value_t, std::string>) {
-				check_result = lua_isstring(L, var_index);
+				check_result = (lua_type(L, var_index) == LUA_TSTRING);
 			} else if constexpr (iris_is_tuple<value_t>::value) {
 				check_result = lua_istable(L, var_index);
 			} else if constexpr (iris_is_keyvalue<value_t>::value) {
@@ -3282,15 +3383,19 @@ namespace iris {
 			} else if constexpr (iris_is_iterable<value_t>::value) {
 				check_result = lua_istable(L, var_index);
 			} else if constexpr (std::is_pointer_v<value_t>) {
-				using internal_type_t = std::remove_pointer_t<value_t>;
-				value_t unchecked_value = get_variable<value_t, true>(L, var_index);
-				value_t checked_value = get_variable<value_t, false>(L, var_index);
-				check_result = checked_value == unchecked_value;
-
-				if constexpr (has_lua_check<internal_type_t>::value) {
-					if (checked_value != nullptr && check_result) {
-						if (!iris_lua_traits_t<internal_type_t>::type::lua_check(iris_lua_t(L), var_index, checked_value)) {
-							check_result = false;
+				using internal_type_t = remove_cvref_t<std::remove_pointer_t<value_t>>;
+				if (lua_isnoneornil(L, var_index)) {
+					check_result = true;
+				} else if (!check_userdata_type<internal_type_t>(L, var_index)) {
+					check_result = false;
+				} else {
+					check_result = true;
+					if constexpr (has_lua_check<internal_type_t>::value) {
+						value_t checked_value = extract_object_ptr<internal_type_t>(L, var_index);
+						if (checked_value != nullptr) {
+							if (!iris_lua_traits_t<internal_type_t>::type::lua_check(iris_lua_t(L), var_index, checked_value)) {
+								check_result = false;
+							}
 						}
 					}
 				}
@@ -3306,9 +3411,15 @@ namespace iris {
 					}
 				}
 			} else if constexpr (std::is_reference_v<type_t> && !std::is_rvalue_reference_v<type_t>) {
-				// returning existing reference from interval storage
+				// returning existing reference from internal storage
 				// must check before calling this
 				check_result = check_required_parameters<required_t<std::remove_reference_t<type_t>*>>(L, env_count, up_base, use_this, index, throw_error);
+			} else if constexpr (has_lua_registar<value_t>::value) {
+				// registered types passed by value or T&& move out of an owned Lua userdata (never a view)
+				check_result = check_required_parameters<required_t<value_t*>>(L, env_count, up_base, use_this, index, throw_error);
+				if (check_result && (static_cast<size_t>(lua_rawlen(L, var_index)) & size_mask_view)) {
+					check_result = false;
+				}
 			} else {
 				if constexpr (has_lua_check<value_t>::value) {
 					check_result = iris_lua_traits_t<value_t>::type::lua_check(iris_lua_t(L), var_index, nullptr);
@@ -3331,14 +3442,17 @@ namespace iris {
 		}
 
 		template <typename function_t, bool use_this, typename return_t, typename... args_t>
-		static int function_proxy_dispatch(lua_State* L, const function_t& function, int env_count) {
+		static int function_proxy_dispatch(lua_State* L, const function_t& function, int env_count, int up_base = 0) {
 			if constexpr (sizeof...(args_t) > 0) {
-				if (!check_required_parameters<args_t...>(L, env_count, 0, use_this, 1, false)) {
-					auto func = lua_tocfunction(L, lua_upvalueindex(1));
-					if (func != nullptr) {
-						return func(L);
+				if (!check_required_parameters<args_t...>(L, env_count, up_base, use_this, 1, false)) {
+					if (!lua_isnoneornil(L, lua_upvalueindex(1)) && lua_isfunction(L, lua_upvalueindex(1))) {
+						int nargs = lua_gettop(L);
+						lua_pushvalue(L, lua_upvalueindex(1));
+						lua_insert(L, 1);
+						lua_call(L, nargs, LUA_MULTRET);
+						return lua_gettop(L);
 					} else {
-						check_required_parameters<args_t...>(L, env_count, 0, use_this, 1, true);
+						check_required_parameters<args_t...>(L, env_count, up_base, use_this, 1, true);
 					}
 				}
 			}
@@ -3350,7 +3464,7 @@ namespace iris {
 				}
 			}
 			
-			int ret = function_invoke<function_t, 0, return_t, std::tuple<cast_arg_type_t<args_t>...>>(L, function, env_count, use_this, 1);
+			int ret = function_invoke<function_t, 0, return_t, std::tuple<cast_arg_type_t<args_t>...>>(L, function, env_count, up_base, use_this, 1);
 
 			if constexpr (use_this) {
 				using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
@@ -3360,33 +3474,80 @@ namespace iris {
 			}
 			
 			if (ret < 0) {
-				syserror(L, "error.exec", "C-function execution error: %s\n", luaL_optstring(L, -1, ""));
+				syserror(L, "error.exec", "C-function execution error: %s\n", safe_error_string(L, -1));
 			}
 
 			return ret;
 		}
 
-		template <auto function, typename return_t, int env_count, bool use_this, typename... args_t>
+		template <auto function, typename return_t, int env_count, bool use_this, int up_base = 0, typename... args_t>
 		static int function_proxy(lua_State* L) {
-			return function_proxy_dispatch<decltype(function), use_this, return_t, args_t...>(L, function, env_count);
+			return function_proxy_dispatch<decltype(function), use_this, return_t, args_t...>(L, function, env_count, up_base);
 		}
 
 		static constexpr int coroutine_state_yield = -1;
 		static constexpr int coroutine_state_error = -2;
 
+		struct vm_token_t {
+			std::shared_ptr<std::atomic<bool>> alive;
+		};
+
+		static int vm_token_gc(lua_State* L) {
+			if (lua_type(L, 1) == LUA_TUSERDATA) {
+				vm_token_t* token = reinterpret_cast<vm_token_t*>(lua_touserdata(L, 1));
+				if (token != nullptr && token->alive) {
+					token->alive->store(false, std::memory_order_release);
+					token->~vm_token_t();
+				}
+				lua_pushnil(L);
+				lua_setmetatable(L, 1);
+			}
+			return 0;
+		}
+
+		static std::shared_ptr<std::atomic<bool>> get_vm_alive_token(lua_State* L) {
+			stack_guard_t guard(L);
+			lua_pushliteral(L, "__iris_vm_token__");
+			lua_rawget(L, LUA_REGISTRYINDEX);
+			if (lua_type(L, -1) == LUA_TUSERDATA) {
+				vm_token_t* token = reinterpret_cast<vm_token_t*>(lua_touserdata(L, -1));
+				auto alive = token->alive;
+				lua_pop(L, 1);
+				return alive;
+			}
+			lua_pop(L, 1);
+
+			auto alive = std::make_shared<std::atomic<bool>>(true);
+			void* ud = lua_newuserdatauv(L, sizeof(vm_token_t), 0);
+			new (ud) vm_token_t{ alive };
+			lua_newtable(L);
+			lua_pushliteral(L, "__gc");
+			lua_pushcfunction(L, &iris_lua_t::vm_token_gc);
+			lua_rawset(L, -3);
+			lua_setmetatable(L, -2);
+			lua_pushliteral(L, "__iris_vm_token__");
+			lua_insert(L, -2);
+			lua_rawset(L, LUA_REGISTRYINDEX);
+			return alive;
+		}
+
+		struct coro_token_t {
+			std::shared_ptr<std::atomic<bool>> vm_alive;
+			void* address = nullptr;
+			std::atomic<bool> active{ true };
+			bool in_invoke = true;
+			bool completed_sync = false;
+			bool completed_error = false;
+			bool resumed_by_iris = false;
+		};
+
 		template <typename function_t, bool use_this, int index, typename coroutine_t, typename tuple_t, typename... args_t>
-		static int function_coroutine_invoke(lua_State* L, const function_t& function, int env_count, int stack_index, args_t&&... params) {
+		static int function_coroutine_invoke(lua_State* L, const function_t& function, int env_count, int up_base, int stack_index, args_t&&... params) {
 			if constexpr (index < std::tuple_size_v<tuple_t>) {
 				if constexpr (std::is_same_v<iris_lua_t, remove_cvref_t<std::tuple_element_t<index, tuple_t>>>) {
-					return function_coroutine_invoke<function_t, use_this, index + 1, coroutine_t, tuple_t>(L, function, env_count, stack_index, std::forward<args_t>(params)..., iris_lua_t(L));
+					return function_coroutine_invoke<function_t, use_this, index + 1, coroutine_t, tuple_t>(L, function, env_count, up_base, stack_index, std::forward<args_t>(params)..., iris_lua_t(L));
 				} else {
-					if (stack_index == 1 && use_this) {
-						return function_coroutine_invoke<function_t, use_this, index + 1, coroutine_t, tuple_t>(L, function, env_count, stack_index + 1, std::forward<args_t>(params)..., get_variable<std::tuple_element_t<index, tuple_t>, true>(L, stack_index));
-					} else if (stack_index <= env_count + (use_this ? 1 : 0)) {
-						return function_coroutine_invoke<function_t, use_this, index + 1, coroutine_t, tuple_t>(L, function, env_count, stack_index + 1, std::forward<args_t>(params)..., get_variable<std::tuple_element_t<index, tuple_t>, true>(L, lua_upvalueindex(1 + stack_index - (use_this ? 1 : 0))));
-					} else {
-						return function_coroutine_invoke<function_t, use_this, index + 1, coroutine_t, tuple_t>(L, function, env_count, stack_index + 1, std::forward<args_t>(params)..., get_variable<std::tuple_element_t<index, tuple_t>, true>(L, stack_index - env_count));
-					}
+					return function_coroutine_invoke<function_t, use_this, index + 1, coroutine_t, tuple_t>(L, function, env_count, up_base, stack_index + 1, std::forward<args_t>(params)..., get_variable<std::tuple_element_t<index, tuple_t>, true>(L, get_var_index(env_count, up_base, use_this, stack_index).first));
 				}
 			} else {
 				IRIS_PROFILE_SCOPE(__FUNCTION__);
@@ -3395,9 +3556,18 @@ namespace iris {
 				auto coroutine = function(std::forward<args_t>(params)...);
 				void* address = coroutine.get_handle().address();
 
-				// save current thread to registry in case of gc
+				auto token = std::make_shared<coro_token_t>();
+				token->vm_alive = get_vm_alive_token(L);
+				token->address = address;
+
+				// save current thread and active token to registry in case of gc or premature resume
+				lua_checkstack(L, 4);
 				lua_pushlightuserdata(L, address);
 				lua_pushthread(L);
+				lua_rawset(L, LUA_REGISTRYINDEX);
+
+				lua_pushlightuserdata(L, L);
+				lua_pushlightuserdata(L, token.get());
 				lua_rawset(L, LUA_REGISTRYINDEX);
 
 				void* self = nullptr;
@@ -3410,87 +3580,133 @@ namespace iris {
 
 				int top = lua_gettop(L);
 				if constexpr (!std::is_void_v<return_t>) {
-					coroutine.complete([=](void* address, return_t&& value) {
+					coroutine.complete([L, self, token](void* address, return_t&& value) {
 						IRIS_PROFILE_SCOPE(__FUNCTION__);
-						void* context = address;
-						
+						if (!token->vm_alive->load(std::memory_order_acquire)) {
+							return;
+						}
+						if (!token->active.exchange(false, std::memory_order_acq_rel)) {
+							return;
+						}
+
+						if (!token->in_invoke && lua_status(L) != LUA_YIELD) {
+							coroutine_cleanup(L, address, token.get());
+							return;
+						}
+
 						if constexpr (use_this) {
-							using this_type = std::remove_pointer_t<typename std::tuple_element_t<0, std::tuple<args_t...>>::required_type_t>;
+							using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
 							if constexpr (has_lua_method_end<this_type>::value) {
 								this_type::lua_method_end(iris_lua_t(L), reinterpret_cast<this_type*>(self), true);
 							}
 						}
 
+						lua_checkstack(L, 4);
+						int pre_top = lua_gettop(L);
+						bool is_error = false;
 						if constexpr (is_optional_result<return_t>::value) {
 							if (value) {
 								push_variable(L, std::move(value.value()));
 							} else {
-								// error!
+								is_error = true;
+								if (token->in_invoke) {
+									push_variable(L, std::move(value.message));
+								} else {
 #if IRIS_LUA_ENABLE_YIELDK
-								push_variable(L, std::move(value.message));
-								context = reinterpret_cast<char*>(L) + 1;
+									push_variable(L, std::move(value.message));
+									push_variable(L, reinterpret_cast<void*>(reinterpret_cast<char*>(L) + 1));
 #else
-								iris_lua_t::systrap(L, "error.resume.legacy", "C-function execution error: %s", value.message.c_str());
-								coroutine_cleanup(L, address);
-								return;
+									iris_lua_t::systrap(L, "error.resume.legacy", "C-function execution error: %s", value.message.c_str());
+									coroutine_cleanup(L, address, token.get());
+									return;
 #endif
+								}
 							}
 						} else {
 							push_variable(L, std::move(value));
 						}
 
-						push_variable(L, context);
-						coroutine_continuation(L, address);
+						if (token->in_invoke) {
+							token->completed_sync = true;
+							token->completed_error = is_error;
+						} else {
+							int pushed = lua_gettop(L) - pre_top;
+							token->resumed_by_iris = true;
+							coroutine_continuation(L, address, token.get(), pushed);
+						}
 					}).run();
 				} else {
-					coroutine.complete([=](void* address) {
+					coroutine.complete([L, self, token](void* address) {
 						IRIS_PROFILE_SCOPE(__FUNCTION__);
-						
+						if (!token->vm_alive->load(std::memory_order_acquire)) {
+							return;
+						}
+						if (!token->active.exchange(false, std::memory_order_acq_rel)) {
+							return;
+						}
+
+						if (!token->in_invoke && lua_status(L) != LUA_YIELD) {
+							coroutine_cleanup(L, address, token.get());
+							return;
+						}
+
 						if constexpr (use_this) {
-							using this_type = std::remove_pointer_t<typename std::tuple_element_t<0, std::tuple<args_t...>>::required_type_t>;
+							using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
 							if constexpr (has_lua_method_end<this_type>::value) {
 								this_type::lua_method_end(iris_lua_t(L), reinterpret_cast<this_type*>(self), true);
 							}
 						}
-						
+
+						lua_checkstack(L, 4);
+						int pre_top = lua_gettop(L);
 						lua_pushnil(L);
-						push_variable(L, address);
-						coroutine_continuation(L, address);
+						if (token->in_invoke) {
+							token->completed_sync = true;
+						} else {
+							int pushed = lua_gettop(L) - pre_top;
+							token->resumed_by_iris = true;
+							coroutine_continuation(L, address, token.get(), pushed);
+						}
 					}).run();
 				}
 
-				// already completed?
-				void* mark = lua_touserdata(L, -1);
-				if (mark == address) {
-					lua_pop(L, 1);
-					int count = lua_gettop(L) - top;
-					IRIS_ASSERT(count >= 0);
-					return count;
-				} else if (mark == reinterpret_cast<char*>(L) + 1) {
-					lua_pop(L, 1);
-					return coroutine_state_error;
+				token->in_invoke = false;
+				if (token->completed_sync) {
+					coroutine_cleanup(L, address, token.get());
+					if (token->completed_error) {
+						return coroutine_state_error;
+					} else {
+						int count = lua_gettop(L) - top;
+						IRIS_ASSERT(count >= 0);
+						return count;
+					}
 				} else {
 					return coroutine_state_yield;
 				}
 			}
 		}
 
-		static void coroutine_cleanup(lua_State* L, void* address) {
+		static void coroutine_cleanup(lua_State* L, void* address, void* expected_token) {
 			// clear thread reference to allow gc collecting
 			lua_pushlightuserdata(L, address);
 			lua_pushnil(L);
 			lua_rawset(L, LUA_REGISTRYINDEX);
+
+			// clear per-thread active token only if it still points to this invocation
+			lua_pushlightuserdata(L, L);
+			lua_rawget(L, LUA_REGISTRYINDEX);
+			if (lua_touserdata(L, -1) == expected_token) {
+				lua_pop(L, 1);
+				lua_pushlightuserdata(L, L);
+				lua_pushnil(L);
+				lua_rawset(L, LUA_REGISTRYINDEX);
+			} else {
+				lua_pop(L, 1);
+			}
 		}
 
-		static void coroutine_continuation(lua_State* L, void* address) {
+		static void coroutine_continuation(lua_State* L, void* address, void* expected_token, int count) {
 			if (lua_status(L) == LUA_YIELD) {
-				int count = 1;
-				bool ret_error = lua_touserdata(L, -1) == reinterpret_cast<char*>(L) + 1;
-				if (!ret_error) {
-					lua_pop(L, 1);
-				} else {
-					count++;
-				}
 				// Leave any active C++ coroutine fiber lane before resuming Lua:
 				// the completing coroutine's return_value() invokes this callback
 				// while its fiber lane is still active, so without switching back
@@ -3507,24 +3723,47 @@ namespace iris {
 #endif
 				if (ret != LUA_OK && ret != LUA_YIELD) {
 					// error!
-					iris_lua_t::systrap(L, "error.resume", "iris_lua_t::function_coutine_proxy() -> resume error: %s\n", luaL_optstring(L, -1, ""));
+					iris_lua_t::systrap(L, "error.resume", "iris_lua_t::function_coroutine_proxy() -> resume error: %s\n", safe_error_string(L, -1));
 					lua_pop(L, 1);
 				}
 			}
 
-			coroutine_cleanup(L, address);
+			coroutine_cleanup(L, address, expected_token);
 		}
 
 #if IRIS_LUA_ENABLE_YIELDK
+		static int overload_call_continuation(lua_State* L, int status, lua_KContext context) {
+			return lua_gettop(L);
+		}
+
 		static int function_coroutine_continuation(lua_State* L, int status, lua_KContext context) {
 			IRIS_ASSERT(status == LUA_YIELD);
+			lua_pushlightuserdata(L, L);
+			lua_rawget(L, LUA_REGISTRYINDEX);
+			coro_token_t* token = reinterpret_cast<coro_token_t*>(lua_touserdata(L, -1));
+			lua_pop(L, 1);
+
+			if (token == nullptr || !token->resumed_by_iris) {
+				if (token != nullptr) {
+					token->active.store(false, std::memory_order_release);
+					coroutine_cleanup(L, token->address, token);
+				}
+				return syserror(L, "error.resume", "iris_lua_t::function_coroutine_continuation() -> Cannot manually resume a coroutine awaiting an async C++ operation!\n");
+			}
+
+			// clear per-thread token before returning to Lua so chained awaits can register cleanly
+			lua_pushlightuserdata(L, L);
+			lua_pushnil(L);
+			lua_rawset(L, LUA_REGISTRYINDEX);
+
 			// detect error
 			if (lua_touserdata(L, -1) == reinterpret_cast<char*>(L) + 1) {
 				// error happened
 				lua_pop(L, 1);
 				return lua_error(L);
 			} else {
-				return lua_gettop(L) - static_cast<int>(context);
+				int ret = lua_gettop(L) - static_cast<int>(context);
+				return ret >= 0 ? ret : 0;
 			}
 		}
 #endif
@@ -3541,17 +3780,30 @@ namespace iris {
 		struct has_lua_method_end<type_t, iris_void_t<decltype(iris_lua_traits_t<type_t>::type::lua_method_end(std::declval<iris_lua_t>(), std::declval<type_t*>(), true))>> : std::true_type {};
 
 		template <typename function_t, bool use_this, typename coroutine_t, typename... args_t>
-		static int function_coroutine_proxy_dispatch(lua_State* L, const function_t& function, int env_count) {
+		static int function_coroutine_proxy_dispatch(lua_State* L, const function_t& function, int env_count, int up_base = 0) {
 			if constexpr (sizeof...(args_t) > 0) {
-				if (!check_required_parameters<args_t...>(L, 0, 0, use_this, 1, false)) {
-					auto func = lua_tocfunction(L, lua_upvalueindex(1));
-					if (func != nullptr) {
-						return func(L);
+				if (!check_required_parameters<args_t...>(L, env_count, up_base, use_this, 1, false)) {
+					if (!lua_isnoneornil(L, lua_upvalueindex(1)) && lua_isfunction(L, lua_upvalueindex(1))) {
+						int nargs = lua_gettop(L);
+						lua_pushvalue(L, lua_upvalueindex(1));
+						lua_insert(L, 1);
+#if IRIS_LUA_ENABLE_YIELDK
+						lua_callk(L, nargs, LUA_MULTRET, 0, &iris_lua_t::overload_call_continuation);
+#else
+						lua_call(L, nargs, LUA_MULTRET);
+#endif
+						return lua_gettop(L);
 					} else {
-						check_required_parameters<args_t...>(L, 0, 0, use_this, 1, true);
+						check_required_parameters<args_t...>(L, env_count, up_base, use_this, 1, true);
 					}
 				}
 			}
+
+#if LUA_VERSION_NUM >= 503
+			if (!lua_isyieldable(L)) {
+				return syserror(L, "error.yield", "iris_lua_t::function_coroutine_proxy() -> Current Lua thread is not yieldable!\n");
+			}
+#endif
 
 			if constexpr (use_this) {
 				using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
@@ -3562,7 +3814,7 @@ namespace iris {
 
 			const int base = lua_gettop(L);
 			int count = 0;
-			if ((count = function_coroutine_invoke<function_t, use_this, 0, coroutine_t, std::tuple<cast_arg_type_t<args_t>...>>(L, function, env_count, 1)) >= 0) {
+			if ((count = function_coroutine_invoke<function_t, use_this, 0, coroutine_t, std::tuple<cast_arg_type_t<args_t>...>>(L, function, env_count, up_base, 1)) >= 0) {
 				return count;
 			} else {
 				if (count == coroutine_state_error) {
@@ -3584,9 +3836,9 @@ namespace iris {
 			}
 		}
 
-		template <auto function, typename coroutine_t, int env_count, bool use_this, typename... args_t>
+		template <auto function, typename coroutine_t, int env_count, bool use_this, int up_base = 0, typename... args_t>
 		static int function_coroutine_proxy(lua_State* L) {
-			return function_coroutine_proxy_dispatch<decltype(function), use_this, coroutine_t, args_t...>(L, function, env_count);
+			return function_coroutine_proxy_dispatch<decltype(function), use_this, coroutine_t, args_t...>(L, function, env_count, up_base);
 		}
 
 		static int index_proxy(lua_State* L) {
@@ -3770,6 +4022,7 @@ namespace iris {
 		template <typename functor_t>
 		static void push_property_functor(lua_State* L, functor_t&& functor) {
 			using value_t = remove_cvref_t<functor_t>;
+			static_assert(alignof(value_t) <= alignof(lua_Number), "Too large alignment for property functor.");
 			void* userdata = lua_newuserdatauv(L, iris_to_alignment(sizeof(value_t), size_mask_alignment), 0);
 			if constexpr (std::is_rvalue_reference_v<functor_t&&>) {
 				new (userdata) value_t(std::move(functor));
@@ -3813,10 +4066,11 @@ namespace iris {
 
 			using traits_t = functor_property_traits_t<decltype(&setter_t::operator ())>;
 			using first_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
-			using value_t = remove_cvref_t<std::tuple_element_t<1, typename traits_t::args_tuple>>;
+			using param_t = std::tuple_element_t<1, typename traits_t::args_tuple>;
+			using value_t = cast_arg_type_t<param_t>;
 
-			if (!check_required_parameters<value_t>(L, 0, 0, false, 3, true)) {
-				return syserror(L, "error.parameter", "Invalid value for property of type %s.\n", get_lua_name<value_t>());
+			if (!check_required_parameters<param_t>(L, 0, 0, false, 3, true)) {
+				return syserror(L, "error.parameter", "Invalid value for property of type %s.\n", get_lua_name<param_t>());
 			}
 
 			if constexpr (std::is_pointer_v<first_t>) {
@@ -3834,12 +4088,13 @@ namespace iris {
 			using traits_t = member_callable_traits_t<decltype(setter)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			static_assert(traits_t::arg_count == 1, "A property setter must take exactly one value argument besides the owner.");
-			using value_t = remove_cvref_t<std::tuple_element_t<0, typename traits_t::args_tuple>>;
+			using param_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
+			using value_t = cast_arg_type_t<param_t>;
 
 			owner_t* object = check_property_owner<owner_t>(L);
 
-			if (!check_required_parameters<value_t>(L, 0, 0, false, 3, true)) {
-				return syserror(L, "error.parameter", "Invalid value for property of type %s.\n", get_lua_name<value_t>());
+			if (!check_required_parameters<param_t>(L, 0, 0, false, 3, true)) {
+				return syserror(L, "error.parameter", "Invalid value for property of type %s.\n", get_lua_name<param_t>());
 			}
 
 			if constexpr (std::is_member_function_pointer_v<decltype(setter)>) {
@@ -3954,6 +4209,7 @@ namespace iris {
 		static int push_proxy_owned_variable(lua_State* L, const typename proxy_t::container_t& source) {
 			using container_t = typename proxy_t::container_t;
 			static_assert(!std::is_const_v<container_t>, "Owned proxy requires a mutable container type.");
+			static_assert(alignof(proxy_t) <= alignof(lua_Number) && alignof(container_t) <= alignof(lua_Number), "Too large alignment for proxy container.");
 
 			iris_lua_t lua(L);
 
@@ -4019,12 +4275,13 @@ namespace iris {
 
 		template <typename type_t, typename first_t, typename... envs_t>
 		static reflection_t push_variable(lua_State* L, type_t&& variable, first_t&& first, envs_t&&... envs) {
+			using value_t = remove_cvref_t<type_t>;
 			auto executor = [&](lua_State* L, first_t&& first, envs_t&&... envs) {
-				return push_method<&type_t::operator ()>(L, std::forward<type_t>(variable), &type_t::operator (), std::forward<first_t>(first), std::forward<envs_t>(envs)...);
+				return push_method<&value_t::operator (), void>(L, std::forward<type_t>(variable), &value_t::operator (), std::forward<first_t>(first), std::forward<envs_t>(envs)...);
 			};
 
-			if constexpr (iris_lua_traits_t<decltype(&type_t::operator ())>::value) {
-				return iris_lua_traits_t<decltype(type_t::operator ())>::type::template lua_tostack<&type_t::operator ()>(L, std::forward<type_t>(variable), executor, std::forward<first_t>(first), std::forward<envs_t>(envs)...);
+			if constexpr (iris_lua_traits_t<decltype(&value_t::operator ())>::value) {
+				return iris_lua_traits_t<decltype(&value_t::operator ())>::type::template lua_tostack<&value_t::operator ()>(L, std::forward<type_t>(variable), executor, std::forward<first_t>(first), std::forward<envs_t>(envs)...);
 			} else {
 				return executor(L, std::forward<first_t>(first), std::forward<envs_t>(envs)...);
 			}
@@ -4074,9 +4331,15 @@ namespace iris {
 				lua_pushinteger(L, static_cast<lua_Integer>(variable));
 			} else if constexpr (std::is_floating_point_v<value_t>) {
 				lua_pushnumber(L, static_cast<lua_Number>(variable));
+			} else if constexpr (std::is_same_v<value_t, const char*> || std::is_same_v<value_t, char*>) {
+				if (variable != nullptr) {
+					lua_pushstring(L, variable);
+				} else {
+					lua_pushnil(L);
+				}
 			} else if constexpr (std::is_constructible_v<std::string_view, value_t>) {
 				std::string_view view = variable;
-				lua_pushlstring(L, view.data(), view.length());
+				lua_pushlstring(L, view.data() != nullptr ? view.data() : "", view.length());
 			} else if constexpr (iris_is_tuple<value_t>::value) {
 				lua_createtable(L, std::tuple_size_v<value_t>, 0);
 				push_tuple_variables<0>(L, std::forward<type_t>(variable));
@@ -4276,10 +4539,8 @@ namespace iris {
 						// dump function
 						struct str_Writer state;
 						state.init = 0;
-#if LUA_VERSION_NUM >= 505
 						lua_pushvalue(L, index);
 						state.result_stack = lua_gettop(L);
-#endif
 
 #if LUA_VERSION_NUM >= 503
 						if (lua_dump(L, &encode_function_writer, &state, 1) != 0) {
@@ -4288,14 +4549,13 @@ namespace iris {
 #endif
 							// unable to dump function
 							lua_pushnil(T);
-#if LUA_VERSION_NUM >= 505
 							lua_pop(L, 1);
-#endif
 							break;
 						}
 
 #if LUA_VERSION_NUM <= 504
 						luaL_pushresult(&state.B);
+						lua_replace(L, state.result_stack);
 #endif
 						size_t len;
 						const char* s = lua_tolstring(L, -1, &len);
@@ -4350,7 +4610,9 @@ namespace iris {
 						}
 					} else {
 						stack_guard_t guard(T, 1);
-						if (cross_transfer_metatable(L, target, recursion_source, recursion_target, recursion_index, depth) != -1) {
+						int new_index = cross_transfer_metatable(L, target, recursion_source, recursion_target, recursion_index, depth);
+						if (new_index != -1) {
+							recursion_index = new_index;
 							size_t rawlen = static_cast<size_t>(lua_rawlen(L, absindex));
 							if (rawlen & size_mask_view) {
 								lua_pushliteral(T, "__view");
@@ -4380,9 +4642,9 @@ namespace iris {
 									target.native_push_variable(nullptr);
 								} else {
 									if constexpr (move) {
-										reinterpret_cast<decltype(&copy_construct_stub<void*>)>(ptr)(T, src, rawlen);
-									} else {
 										reinterpret_cast<decltype(&move_construct_stub<void*>)>(ptr)(T, src, rawlen);
+									} else {
+										reinterpret_cast<decltype(&copy_construct_stub<void*>)>(ptr)(T, src, rawlen);
 									}
 
 									// notice that we do not copy user values
@@ -4442,12 +4704,28 @@ namespace iris {
 					// copy table
 					recursion_index = cross_transfer_variable<false>(L, target, -2, recursion_source, recursion_target, recursion_index, depth + 1);
 
-					// copy metatable
+					// copy metatable (direct metatable or cast_type wrapper { __index = base_meta })
 					if (lua_getmetatable(L, -2)) {
 						int new_index = cross_transfer_metatable(L, target, recursion_source, recursion_target, recursion_index, depth + 1);
 						if (new_index != -1) {
 							recursion_index = new_index;
 							lua_setmetatable(T, -2);
+						} else {
+							lua_pushliteral(L, "__index");
+							lua_rawget(L, -2);
+							if (lua_type(L, -1) == LUA_TTABLE) {
+								int base_index = cross_transfer_metatable(L, target, recursion_source, recursion_target, recursion_index, depth + 1);
+								if (base_index != -1) {
+									recursion_index = base_index;
+									lua_newtable(T);
+									lua_pushliteral(T, "__index");
+									lua_pushvalue(T, -3);
+									lua_rawset(T, -3);
+									lua_replace(T, -2);
+									lua_setmetatable(T, -2);
+								}
+							}
+							lua_pop(L, 1);
 						}
 
 						lua_pop(L, 1);
@@ -4536,7 +4814,7 @@ namespace iris {
 
 			if constexpr (map_view) {
 				using key_t = typename mutable_container_t::key_type;
-				if (!iris_lua_t::check_required_parameters<key_t>(L, 0, 0, false, 2, true)) {
+				if (!iris_lua_t::check_required_parameters<key_t>(L, 0, 0, false, 2, false)) {
 					lua_pushnil(L); // non-matching key type simply misses
 					return 1;
 				}
@@ -4795,11 +5073,19 @@ namespace iris {
 				return lua_self_error(L);
 			}
 
-			if (lua_type(L, 2) != LUA_TNUMBER || lua_tointeger(L, 2) < 0) {
+#if LUA_VERSION_NUM >= 502
+			int isnum = 0;
+			lua_Integer new_size = lua_tointegerx(L, 2, &isnum);
+			if (lua_type(L, 2) != LUA_TNUMBER || !isnum || new_size < 0) {
+#else
+			lua_Number num = lua_tonumber(L, 2);
+			lua_Integer new_size = static_cast<lua_Integer>(num);
+			if (lua_type(L, 2) != LUA_TNUMBER || static_cast<lua_Number>(new_size) != num || new_size < 0) {
+#endif
 				return iris_lua_t::syserror(L, "error.parameter", "resize() expects a non-negative integer.\n");
 			}
 
-			self->ptr->resize(static_cast<size_t>(lua_tointeger(L, 2)));
+			self->ptr->resize(static_cast<size_t>(new_size));
 			return 0;
 		}
 

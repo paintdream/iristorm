@@ -35,6 +35,7 @@ static void test_coroutines(lua_t lua);
 static void test_proxy_views(lua_t lua);
 static void test_queue_faces(lua_t lua);
 static void test_shared_elements(lua_t lua);
+static void test_lua_p0_p1_regressions(lua_t lua);
 
 struct vector3 {
 	float x, y, z;
@@ -1083,6 +1084,7 @@ int main(void) {
 	test_proxy_views(lua);
 	test_queue_faces(lua);
 	test_shared_elements(lua);
+	test_lua_p0_p1_regressions(lua);
 
 	lua_close(L);
 	IRIS_ASSERT(ref_count.load(std::memory_order_acquire) == 0);
@@ -1794,4 +1796,344 @@ print("shared element demo passed")
 
 	lua.deref(std::move(graph_type));
 	lua.deref(std::move(node_type));
+}
+
+namespace lua_p0_regression_test {
+	struct tracked_obj_t {
+		int value = 0;
+		bool moved_from = false;
+		static inline int move_ctor_count = 0;
+		static inline int copy_ctor_count = 0;
+		static inline int dtor_count = 0;
+
+		explicit tracked_obj_t(int v = 0) : value(v) {}
+		tracked_obj_t(const tracked_obj_t& rhs) : value(rhs.value) { ++copy_ctor_count; }
+		tracked_obj_t(tracked_obj_t&& rhs) noexcept : value(rhs.value) {
+			rhs.moved_from = true;
+			rhs.value = -1;
+			++move_ctor_count;
+		}
+		~tracked_obj_t() { ++dtor_count; }
+
+		int read_const_ref(const tracked_obj_t& rhs) const { return value + rhs.value; }
+		int take_by_value(tracked_obj_t rhs) const { return value + rhs.value; }
+		int take_by_rvalue(tracked_obj_t&& rhs) const { return value + rhs.value; }
+		int ptr_arg(tracked_obj_t* rhs) const { return rhs ? rhs->value : -99; }
+
+		int ov3() { return 0; }
+		int ov3(int a) { return a; }
+		int ov3(int a, int b) { return a + b; }
+		int ov3(const std::string& s) { return static_cast<int>(s.size()); }
+
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current_new<&lua_t::place_new_object<tracked_obj_t, int>>("new");
+			lua.set_current_new<&lua_t::place_new_object<tracked_obj_t, const tracked_obj_t&>>("from_ref");
+			lua.set_current<&tracked_obj_t::value>("value");
+			lua.set_current<&tracked_obj_t::moved_from>("moved_from");
+			lua.set_current<&tracked_obj_t::read_const_ref>("read_const_ref");
+			lua.set_current<&tracked_obj_t::take_by_value>("take_by_value");
+			lua.set_current<&tracked_obj_t::take_by_rvalue>("take_by_rvalue");
+			lua.set_current<&tracked_obj_t::ptr_arg>("ptr_arg");
+			lua.set_current_overload<static_cast<int (tracked_obj_t::*)()>(&tracked_obj_t::ov3)>("ov3");
+			lua.set_current_overload<static_cast<int (tracked_obj_t::*)(int)>(&tracked_obj_t::ov3)>("ov3");
+			lua.set_current_overload<static_cast<int (tracked_obj_t::*)(int, int)>(&tracked_obj_t::ov3)>("ov3");
+			lua.set_current_overload<static_cast<int (tracked_obj_t::*)(const std::string&)>(&tracked_obj_t::ov3)>("ov3");
+		}
+	};
+
+	struct gc_shared_local_t : lua_t::shared_local_object_t<gc_shared_local_t> {
+		static inline int live_count = 0;
+		gc_shared_local_t() { ++live_count; }
+		~gc_shared_local_t() { --live_count; }
+		int id = 42;
+
+		static lua_t::shared_ref_t<gc_shared_local_t> make_null(lua_t, gc_shared_local_t*) {
+			return nullptr;
+		}
+
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current<&gc_shared_local_t::id>("id");
+			lua.set_current_new<&gc_shared_local_t::make_null>("make_null");
+		}
+	};
+
+	struct base_cross_t {
+		int base_tag() const { return 123; }
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current<&base_cross_t::base_tag>("base_tag");
+		}
+	};
+
+	struct derived_cross_t : base_cross_t {
+		int extra = 456;
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current<&derived_cross_t::extra>("extra");
+		}
+	};
+
+	static const char* return_null_cstr() { return nullptr; }
+}
+
+static void test_lua_p0_p1_regressions(lua_t lua) {
+	using namespace lua_p0_regression_test;
+
+	// 1. const T& must NOT move out of Lua object; by-value/T&& must check non-nil & non-view;
+	//    3+ overloads must dispatch without infinite recursion; manual __gc must not double-destroy
+	{
+		tracked_obj_t::move_ctor_count = 0;
+		tracked_obj_t::copy_ctor_count = 0;
+		tracked_obj_t::dtor_count = 0;
+
+		auto t_type = lua.make_registry_type<tracked_obj_t>();
+		lua.set_global("tracked_obj_t", t_type);
+
+		tracked_obj_t host_obj(55);
+		lua.set_global("host_view", lua.make_object_view(t_type, &host_obj));
+
+		auto r = lua.call<void>(lua.load(R"lua(
+local a = tracked_obj_t.new(10)
+local b = tracked_obj_t.new(20)
+
+-- const T& must borrow by reference without moving
+assert(a:read_const_ref(b) == 30)
+assert(b.value == 20 and b.moved_from == false)
+
+-- constructor taking const T& must also borrow and validate
+local c = tracked_obj_t.from_ref(b)
+assert(c.value == 20 and b.value == 20 and b.moved_from == false)
+assert(not pcall(function() tracked_obj_t.from_ref(nil) end))
+assert(not pcall(function() tracked_obj_t.from_ref(123) end))
+
+-- passing nil / wrong type to by-value T, T&&, T*, const T& must error cleanly (no null deref)
+assert(not pcall(function() a:take_by_value(nil) end))
+assert(not pcall(function() a:take_by_value("bad") end))
+assert(not pcall(function() a:take_by_rvalue(nil) end))
+assert(not pcall(function() a:read_const_ref(nil) end))
+assert(not pcall(function() a:ptr_arg("not_a_userdata") end))
+assert(a:ptr_arg(nil) == -99)
+assert(a:ptr_arg(b) == 20)
+
+-- moving out of a C++ view must be rejected, while const T& on view succeeds
+assert(a:read_const_ref(host_view) == 65)
+assert(not pcall(function() a:take_by_value(host_view) end))
+assert(not pcall(function() a:take_by_rvalue(host_view) end))
+
+-- 4 overloads via set_current_overload (tests >= 3 overloads + string vs int disambiguation)
+assert(a:ov3() == 0)
+assert(a:ov3(7) == 7)
+assert(a:ov3(7, 8) == 15)
+assert(a:ov3("hello") == 5)
+assert(not pcall(function() a.ov3(true) end)) -- invalid self rejected across all 4 overloads
+
+-- by-value T and T&& move-construct from owned Lua userdata
+assert(a:take_by_value(b) == 30)
+assert(b.moved_from == true)
+assert(a:take_by_rvalue(c) == 30)
+assert(c.moved_from == true)
+
+-- manual __gc(obj) must not double-destroy when Lua GC runs later
+local d = tracked_obj_t.new(99)
+getmetatable(d).__gc(d)
+getmetatable(a).__gc(123) -- non-userdata safely ignored
+d = nil
+)lua").value());
+		if (!r) {
+			fprintf(stderr, "Lua p0 regression error: %s\n", r.message.c_str());
+			IRIS_ASSERT(false);
+		}
+		IRIS_ASSERT(tracked_obj_t::move_ctor_count == 3); // take_by_value (2 moves) + take_by_rvalue (1 move); 0 moves for read_const_ref!
+		IRIS_ASSERT(tracked_obj_t::copy_ctor_count == 1); // from_ref only
+
+		int dtors_before_gc = tracked_obj_t::dtor_count;
+		lua.set_global("host_view", nullptr);
+		lua.call<void>(lua.load("collectgarbage('collect') collectgarbage('collect')").value());
+		// d was already destroyed once manually, so collecting a,b,c adds 3 (not 4!)
+		// Verify no crash and dtor_count is exact (a,b,c,d + 3 moved temporaries = 7)
+		IRIS_ASSERT(tracked_obj_t::dtor_count == 7 && dtors_before_gc <= tracked_obj_t::dtor_count);
+
+		lua.clear_registry_type<tracked_obj_t>();
+		lua.deref(std::move(t_type));
+	}
+
+	// 2. Non-trivial capturing lambda must run __gc destructor
+	{
+		struct non_trivial_cap_t {
+			int* counter;
+			explicit non_trivial_cap_t(int* c) : counter(c) {}
+			non_trivial_cap_t(const non_trivial_cap_t& rhs) : counter(rhs.counter) {}
+			non_trivial_cap_t(non_trivial_cap_t&& rhs) noexcept : counter(rhs.counter) { rhs.counter = nullptr; }
+			~non_trivial_cap_t() { if (counter) { ++(*counter); } }
+		};
+
+		int destroyed = 0;
+		{
+			non_trivial_cap_t cap(&destroyed);
+			lua.set_global("gc_lambda", [c = std::move(cap)](int x) { return x + 1; });
+		}
+		IRIS_ASSERT(destroyed == 0);
+		auto res = lua.call<int>(lua.get_global<lua_t::ref_t>("gc_lambda").value(), 41);
+		IRIS_ASSERT(res && res.value() == 42);
+		lua.set_global("gc_lambda", nullptr);
+		lua.call<void>(lua.load("collectgarbage('collect') collectgarbage('collect')").value());
+		IRIS_ASSERT(destroyed == 1);
+	}
+
+	// 3. Non-string Lua error object (and non-string __tostring) must not trigger lua_atpanic
+	{
+		auto r1 = lua.call<void>(lua.load("error({ code = 42 })").value());
+		IRIS_ASSERT(!r1 && !r1.message.empty());
+
+		auto r2 = lua.call<void>(lua.load("local t = setmetatable({}, { __tostring = function() return 12345 end }); error(t)").value());
+		IRIS_ASSERT(!r2 && !r2.message.empty());
+	}
+
+	// 4. encode/decode Lua function capturing _ENV + corrupted/truncated decode stream rejection
+	{
+		auto fn = lua.call<lua_t::ref_t>(lua.load("local k = 7 return function(x) return tostring(x + k) end").value()).value();
+		auto enc = lua.encode<std::string>(std::move(fn));
+		IRIS_ASSERT(enc);
+		auto dec = lua.decode<lua_t::ref_t>(enc.value());
+		IRIS_ASSERT(dec);
+		auto call_res = lua.call<std::string>(dec.value(), 35);
+		IRIS_ASSERT(call_res && call_res.value() == "42");
+		lua.deref(std::move(dec.value()));
+
+		// Corrupted LUA_TFUNCTION length out of bounds -> clean error (no OOB read)
+		std::string bad_func;
+		bad_func.push_back(static_cast<char>(LUA_TFUNCTION));
+		lua_Integer huge_len = 0x7FFFFFFF;
+		bad_func.append(reinterpret_cast<const char*>(&huge_len), sizeof(huge_len));
+		auto bad_res = lua.decode<lua_t::ref_t>(bad_func);
+		IRIS_ASSERT(!bad_res);
+
+		// Unknown tag -> clean error
+		std::string bad_tag(1, static_cast<char>(0x7E));
+		auto bad_tag_res = lua.decode<lua_t::ref_t>(bad_tag);
+		IRIS_ASSERT(!bad_tag_res);
+	}
+
+	// 5. ref_t::for_each early break stack balance + rvalue overload + non-table safety; refvalue_t::operator==; null const char*
+	{
+		auto t = lua.make_table([](lua_t lua) {
+			lua.set_current("a", 1);
+			lua.set_current("b", 2);
+			lua.set_current("c", 3);
+		});
+		int visited = 0;
+		t.for_each<int, std::string_view>(lua, [&visited](std::string_view, int) {
+			++visited;
+			return true; // early break must pop both key and value
+		});
+		IRIS_ASSERT(visited == 1);
+
+		// rvalue for_each compiles and runs
+		int visited2 = 0;
+		std::move(t).for_each<int, std::string_view>(lua, [&visited2](std::string_view, int) {
+			++visited2;
+			return false;
+		}).deref(lua);
+		IRIS_ASSERT(visited2 == 3);
+
+		// refvalue_t::operator==
+		lua_t::refvalue_t<int> rv1(LUA_REFNIL, 10);
+		lua_t::refvalue_t<int> rv2(LUA_REFNIL, 10);
+		lua_t::refvalue_t<int> rv3(LUA_REFNIL, 20);
+		IRIS_ASSERT(rv1 == rv1 && rv1 == rv2 && !(rv1 == rv3));
+
+		// null const char* -> nil
+		lua.set_global<&return_null_cstr>("return_null_cstr");
+		auto null_r = lua.call<void>(lua.load("assert(return_null_cstr() == nil)").value());
+		IRIS_ASSERT(null_r);
+	}
+
+	// 6. shared_local_object_t actually collects on GC (no registry leak) + null shared_ref_t factory
+	{
+		gc_shared_local_t::live_count = 0;
+		auto st = lua.make_registry_type<gc_shared_local_t>();
+		lua.set_global("gc_shared_local_t", st);
+		{
+			auto obj = lua_t::shared_ref_t<gc_shared_local_t>::make();
+			lua.set_global("sl_a", obj);
+			lua.set_global("sl_b", obj);
+		}
+		IRIS_ASSERT(gc_shared_local_t::live_count == 1);
+		auto eq_r = lua.call<void>(lua.load(R"lua(
+assert(rawequal(sl_a, sl_b))
+assert(sl_a.id == 42)
+assert(not pcall(function() gc_shared_local_t.make_null() end))
+sl_a = nil
+sl_b = nil
+collectgarbage('collect')
+collectgarbage('collect')
+)lua").value());
+		if (!eq_r) {
+			fprintf(stderr, "shared_local_object_t regression error: %s\n", eq_r.message.c_str());
+			IRIS_ASSERT(false);
+		}
+		IRIS_ASSERT(gc_shared_local_t::live_count == 0);
+		lua.clear_registry_type<gc_shared_local_t>();
+		lua.deref(std::move(st));
+	}
+
+	// 7. proxy_view_t: wrong map key returns nil (no error); resize(3.5) rejected (does not wipe to 0)
+	{
+		auto acct_type = lua.make_registry_type<proxy_test::account_t>();
+		lua.set_global("p0_acct", lua.make_object<proxy_test::account_t>(acct_type, proxy_test::account_t()));
+		auto r = lua.call<void>(lua.load(R"lua(
+local m = getmetatable(p0_acct.numbers)
+m.clear(p0_acct.numbers)
+m.push_back(p0_acct.numbers, 1)
+m.push_back(p0_acct.numbers, 2)
+m.push_back(p0_acct.numbers, 3)
+assert(p0_acct.scores[999] == nil) -- non-string key on map<string,int> must return nil, not error
+assert(not pcall(function() m.resize(p0_acct.numbers, 3.5) end))
+assert(#p0_acct.numbers == 3)
+)lua").value());
+		if (!r) {
+			fprintf(stderr, "proxy_view_t regression error: %s\n", r.message.c_str());
+			IRIS_ASSERT(false);
+		}
+		lua.set_global("p0_acct", nullptr);
+		lua.deref(std::move(acct_type));
+	}
+
+	// 8. cross_transfer_variable: cast_type base metatable chain preserved + copy vs move stub correctness
+	{
+		lua_State* T = luaL_newstate();
+		luaL_openlibs(T);
+		lua_t target(T);
+
+		auto base_t = lua.make_registry_type<base_cross_t>();
+		auto derived_t = lua.make_registry_type<derived_cross_t>(base_t);
+		auto obj_ref = lua.make_object<derived_cross_t>(derived_t);
+
+		lua.native_push_variable(obj_ref);
+		lua.native_cross_transfer_variable<false>(target, -1); // copy transfer
+		lua.native_pop_variable(1);
+		target.set_global("x_derived", target.native_get_variable<lua_t::ref_t>(-1));
+		target.native_pop_variable(1);
+
+		auto xr = target.call<void>(target.load("assert(x_derived.extra == 456 and x_derived:base_tag() == 123)").value());
+		if (!xr) {
+			fprintf(stderr, "cross_transfer base chain error: %s\n", xr.message.c_str());
+			IRIS_ASSERT(false);
+		}
+
+		lua.deref(std::move(obj_ref));
+		lua.clear_registry_type<derived_cross_t>();
+		lua.clear_registry_type<base_cross_t>();
+		lua.deref(std::move(derived_t));
+		lua.deref(std::move(base_t));
+		lua_close(T);
+	}
+
+#if USE_LUA_COROUTINE && LUA_VERSION_NUM >= 503
+	// 9. Calling a C++ coroutine method from non-yieldable Lua main thread must fail cleanly
+	{
+		auto r = lua.call<void>(lua.load("local a = example_t.new(1); a.coro_get_int('hi')").value());
+		IRIS_ASSERT(!r && r.message.find("not yieldable") != std::string::npos);
+	}
+#endif
+
+	printf("lua p0/p1 regressions passed!\n");
 }
