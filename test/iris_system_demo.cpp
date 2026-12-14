@@ -544,13 +544,13 @@ int main(void) {
 			using quick_list_t::address_to_nodes;
 		};
 
-		static_assert(std::is_same_v<decltype(expose_t::nodes), std::vector<typename quick_list_t::node_t*, counting_allocator_t<typename quick_list_t::node_t*>>>);
-		static_assert(std::is_same_v<decltype(expose_t::address_to_nodes), std::vector<iris_key_value_t<const void*, typename quick_list_t::node_t*>, counting_allocator_t<iris_key_value_t<const void*, typename quick_list_t::node_t*>>>>);
+		static_assert(std::is_same<decltype(expose_t::nodes), std::vector<typename quick_list_t::node_t*, counting_allocator_t<typename quick_list_t::node_t*>>>::value, "nodes must use routed allocator");
+		static_assert(std::is_same<decltype(expose_t::address_to_nodes), std::vector<iris_key_value_t<const void*, typename quick_list_t::node_t*>, counting_allocator_t<iris_key_value_t<const void*, typename quick_list_t::node_t*>>>>::value, "address_to_nodes must use routed allocator");
 
 		using routed_systems_t = iris_systems_t<entity_t, counting_allocator_t, counting_allocator_t>;
 		using routed_info_t = typename routed_systems_t::system_info_t;
 		using routed_key_t = iris_key_value_t<size_t, void*>;
-		static_assert(std::is_same_v<decltype(std::declval<routed_info_t&>().components), std::vector<routed_key_t, counting_allocator_t<routed_key_t>>>);
+		static_assert(std::is_same<decltype(std::declval<routed_info_t&>().components), std::vector<routed_key_t, counting_allocator_t<routed_key_t>>>::value, "system_info_t::components must use routed allocator");
 
 		// runtime: build a routed ECS large enough to add component-pool NODES
 		// (the bookkeeping tables must grow on the routed allocator), then make

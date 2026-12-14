@@ -193,10 +193,7 @@ namespace iris {
 			}
 
 			struct rollback_guard_t {
-				iris_system_t& self;
-				size_t pushed_count = 0;
-				bool pushed_entity = false;
-				bool committed = false;
+				explicit rollback_guard_t(iris_system_t& s) noexcept : self(s), pushed_count(0), pushed_entity(false), committed(false) {}
 				~rollback_guard_t() noexcept {
 					if (!committed) {
 						if (pushed_entity) {
@@ -205,7 +202,12 @@ namespace iris {
 						self.rollback_pushed_components<0>(pushed_count);
 					}
 				}
-			} rollback_guard{ *this };
+
+				iris_system_t& self;
+				size_t pushed_count;
+				bool pushed_entity;
+				bool committed;
+			} rollback_guard(*this);
 
 			emplace_components<sizeof...(components_t)>(rollback_guard.pushed_count, std::forward<elements_t>(t)...);
 

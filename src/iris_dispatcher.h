@@ -1031,7 +1031,9 @@ namespace iris {
 			routine_handle_t(routine_handle_t&& rhs) noexcept : routine(rhs.routine) { rhs.routine = nullptr; }
 			routine_handle_t& operator = (routine_handle_t&& rhs) noexcept { std::swap(routine, rhs.routine); return *this; }
 			routine_t* move() noexcept {
-				return std::exchange(routine, nullptr);
+				routine_t* r = routine;
+				routine = nullptr;
+				return r;
 			}
 
 			void clear() noexcept {
@@ -1106,7 +1108,7 @@ namespace iris {
 
 		// dispatch a task
 		void dispatch(routine_handle_t&& routine_handle) {
-			routine_t* routine = std::exchange(routine_handle.routine, nullptr);
+			routine_t* routine = routine_handle.move();
 			impl::atomic_guard_t<impl::guard_operation_t::add> guard(routine->lock_count);
 			if (routine->lock_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
 				if (routine->routine) {
@@ -1665,14 +1667,15 @@ namespace iris {
 		typename std::enable_if<is_large_task<callable_t>::value, task_base_t*>::type new_task(callable_t&& func) {
 			large_task_t* task = large_task_allocator.allocate(1);
 			struct alloc_guard_t {
-				large_task_allocator_t& alloc;
-				large_task_t* ptr;
+				alloc_guard_t(large_task_allocator_t& a, large_task_t* p) noexcept : alloc(a), ptr(p) {}
 				~alloc_guard_t() noexcept {
 					if (ptr != nullptr) {
 						alloc.deallocate(ptr, 1);
 					}
 				}
-			} alloc_guard{ large_task_allocator, task };
+				large_task_allocator_t& alloc;
+				large_task_t* ptr;
+			} alloc_guard(large_task_allocator, task);
 			new (task) large_task_t(std::forward<callable_t>(func), nullptr, 0);
 			alloc_guard.ptr = nullptr;
 			task_count.fetch_add(1, std::memory_order_relaxed);
@@ -1696,14 +1699,15 @@ namespace iris {
 			task_t<decayed_t>* task = reinterpret_cast<task_t<decayed_t>*>(raw);
 			static_assert(sizeof(task_t<decayed_t>) == sizeof(normal_task_t), "Task size mismatch!");
 			struct alloc_guard_t {
-				task_allocator_t& alloc;
-				normal_task_t* ptr;
+				alloc_guard_t(task_allocator_t& a, normal_task_t* p) noexcept : alloc(a), ptr(p) {}
 				~alloc_guard_t() noexcept {
 					if (ptr != nullptr) {
 						alloc.deallocate(ptr, 1);
 					}
 				}
-			} alloc_guard{ current_allocator, raw };
+				task_allocator_t& alloc;
+				normal_task_t* ptr;
+			} alloc_guard(current_allocator, raw);
 			new (task) task_t<decayed_t>(std::forward<callable_t>(func), nullptr, index + 1);
 			alloc_guard.ptr = nullptr;
 			task_count.fetch_add(1, std::memory_order_relaxed);
@@ -1711,14 +1715,20 @@ namespace iris {
 			return task;
 		}
 
+		struct indirect_task_t {
+			iris_async_worker_t* worker;
+			task_base_t* task;
+			void operator () () const {
+				worker->execute_task(task);
+			}
+		};
+
 		template <typename callable_t>
 		typename std::enable_if<!is_inline_grid_task<callable_t>::value, task_base_t*>::type construct_task_at(normal_task_t* task, callable_t&& func) {
 			task_base_t* p = new_task(std::forward<callable_t>(func));
-			auto adapter = [this, p]() {
-				execute_task(p);
-			};
+			indirect_task_t adapter = { this, p };
 
-			static_assert(is_inline_grid_task<decltype(adapter)>::value, "Incompatible platform, please increase the size of normal_task_t!");
+			static_assert(is_inline_grid_task<indirect_task_t>::value, "Incompatible platform, please increase the size of normal_task_t!");
 			return construct_task_at(task, std::move(adapter));
 		}
 
