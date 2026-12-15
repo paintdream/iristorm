@@ -3989,6 +3989,8 @@ namespace iris {
 			using traits_t = member_callable_traits_t<decltype(getter)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			static_assert(!std::is_void_v<typename traits_t::result>, "A property getter must not return void.");
+			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value,
+				"Property getters returning optional_result_t are not supported (would silently map errors to nil).");
 			static_assert(traits_t::arg_count == 0, "A property getter must take no arguments besides the owner.");
 
 			owner_t* object = check_property_owner<owner_t>(L);
@@ -4061,7 +4063,10 @@ namespace iris {
 
 			owner_t* object = check_property_owner<owner_t>(L);
 
-			using first_t = std::tuple_element_t<0, typename functor_property_traits_t<decltype(&getter_t::operator ())>::args_tuple>;
+			using traits_t = functor_property_traits_t<decltype(&getter_t::operator ())>;
+			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value,
+				"Property functor getters returning optional_result_t are not supported (would silently map errors to nil).");
+			using first_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
 			stack_guard_t guard(L, 1);
 			if constexpr (std::is_pointer_v<first_t>) {
 				push_variable(L, (*functor)(object));
@@ -4081,6 +4086,8 @@ namespace iris {
 			owner_t* object = check_property_owner<owner_t>(L);
 
 			using traits_t = functor_property_traits_t<decltype(&setter_t::operator ())>;
+			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value,
+				"Property functor setters returning optional_result_t are not supported (would silently drop errors).");
 			using first_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
 			using param_t = std::tuple_element_t<1, typename traits_t::args_tuple>;
 			using value_t = cast_arg_type_t<param_t>;
@@ -4102,6 +4109,8 @@ namespace iris {
 		template <auto setter, typename subtype_t>
 		static int property_custom_set_proxy(lua_State* L) {
 			using traits_t = member_callable_traits_t<decltype(setter)>;
+			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value,
+				"Property setters returning optional_result_t are not supported (would silently drop errors).");
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			static_assert(traits_t::arg_count == 1, "A property setter must take exactly one value argument besides the owner.");
 			using param_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
