@@ -37,6 +37,13 @@ IF (EMSCRIPTEN)
 	SET (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -s USE_PTHREADS=1")
 	SET (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -s PTHREAD_POOL_SIZE=16")
 	SET (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -s SHARED_MEMORY=1")
+	# Tests exercise throw/catch paths (insert rollback, failure reporting),
+	# while Emscripten disables C++ exception catching by default. Use the
+	# JS-based exception model, which coexists with the JS longjmp that the
+	# built-in Lua relies on (native Wasm EH breaks emscripten_longjmp).
+	# The setting is compile+link, so it must be passed to both.
+	SET (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -sDISABLE_EXCEPTION_CATCHING=0")
+	SET (CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -sDISABLE_EXCEPTION_CATCHING=0")
 	# The test harness blocks the calling thread on futures. Under Emscripten
 	# every pthread_create issued from a worker has to be proxied to and
 	# serviced by the JS main thread; if main() itself is blocked there, thread
