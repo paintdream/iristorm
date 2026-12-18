@@ -1894,10 +1894,11 @@ namespace iris {
 
 #if IRIS_ATOMIC_WAIT
 				// adaptive spin absorbs in-flight pushes before parking
-				static constexpr size_t delay_spin_rounds = 32;
-				static constexpr size_t delay_spin_pauses = 16;
+				static constexpr size_t delay_spin_rounds = 4;
+				static constexpr size_t delay_spin_pauses = 4;
 
-				for (size_t spins = 0; !is_terminated(); ) {
+				size_t spins = 0;
+				while (!is_terminated()) {
 					if (task_count.load(std::memory_order_acquire) != 0) {
 						if (fetch(waiting_thread_count.load(std::memory_order_relaxed)).first != ~size_t(0)) {
 							return;
