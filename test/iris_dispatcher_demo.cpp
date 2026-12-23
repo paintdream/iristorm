@@ -1135,4 +1135,176 @@ void review_regressions() {
 		worker.join();
 		worker.make_current(~size_t(0));
 	}
+
+	// 7. warp.yield() inside execute_internal() must not strand queueing in pending (lost wakeup)
+	{
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+		iris_async_worker_t<> worker(0);
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		warp_t w(worker);
+		size_t ran = 0;
+
+		// Case A: yield with a remaining task already in the queue, then a follow-up task
+		w.queue_routine_post([&w, &ran]() {
+			ran++;
+			w.yield();
+		});
+		w.queue_routine_post([&ran]() {
+			ran++;
+		});
+		for (size_t i = 0; i < 16 && ran < 2; i++) {
+			worker.poll_one();
+		}
+		IRIS_ASSERT(ran == 2);
+
+		w.queue_routine_post([&ran]() {
+			ran++;
+		});
+		for (size_t i = 0; i < 16 && ran < 3; i++) {
+			worker.poll_one();
+		}
+		IRIS_ASSERT(ran == 3);
+
+		// Case B: single task yields when queue is otherwise empty; subsequent post must still flush
+		w.queue_routine_post([&w, &ran]() {
+			ran++;
+			w.yield();
+		});
+		for (size_t i = 0; i < 16 && ran < 4; i++) {
+			worker.poll_one();
+		}
+		IRIS_ASSERT(ran == 4);
+
+		w.queue_routine_post([&ran]() {
+			ran++;
+		});
+		for (size_t i = 0; i < 16 && ran < 5; i++) {
+			worker.poll_one();
+		}
+		IRIS_ASSERT(ran == 5);
+
+		// Case C: task suspends and yields before returning (*warp_ptr != this must take precedence over is_suspended())
+		w.queue_routine_post([&w, &ran]() {
+			ran++;
+			w.suspend();
+			w.yield();
+			w.resume();
+		});
+		w.queue_routine_post([&ran]() {
+			ran++;
+		});
+		for (size_t i = 0; i < 16 && ran < 7; i++) {
+			worker.poll_one();
+		}
+		IRIS_ASSERT(ran == 7);
+
+		w.queue_routine_post([&ran]() {
+			ran++;
+		});
+		for (size_t i = 0; i < 16 && ran < 8; i++) {
+			worker.poll_one();
+		}
+		IRIS_ASSERT(ran == 8);
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
+
+	// 8. resume() while executing must not clobber executing -> idle and trigger duplicate flush_warp()
+	{
+		struct flush_track_warp_t : iris_warp_t<iris_async_worker_t<>, strand, flush_track_warp_t> {
+			explicit flush_track_warp_t(iris_async_worker_t<>& worker) : iris_warp_t<iris_async_worker_t<>, strand, flush_track_warp_t>(worker), flush_count(0) {}
+			void enter_warp() {}
+			void leave_warp() {}
+			size_t enter_join_warp() { return 0; }
+			size_t leave_join_warp() { return 0; }
+			void suspend_warp() {}
+			void resume_warp() {}
+			void flush_warp() { flush_count.fetch_add(1, std::memory_order_release); }
+			std::atomic<size_t> flush_count;
+		};
+
+		iris_async_worker_t<> worker(2);
+		worker.start();
+
+		flush_track_warp_t w(worker);
+		std::atomic<int> entered(0);
+		std::atomic<int> release(0);
+		std::atomic<int> posted(0);
+		std::atomic<int> ran(0);
+
+		w.queue_routine_post([&]() {
+			entered.store(1, std::memory_order_release);
+			while (release.load(std::memory_order_acquire) == 0) {
+				std::this_thread::yield();
+			}
+			ran.fetch_add(1, std::memory_order_release);
+		});
+
+		while (entered.load(std::memory_order_acquire) == 0) {
+			std::this_thread::yield();
+		}
+		IRIS_ASSERT(w.flush_count.load(std::memory_order_acquire) == 1);
+
+		// Suspend + resume while executor is actively running inside execute_internal()
+		w.suspend();
+		w.resume();
+
+		// Push a second task from a worker thread so push()->flush() runs directly while Task 1 is still executing
+		worker.queue([&]() {
+			w.queue_routine_post([&]() {
+				ran.fetch_add(1, std::memory_order_release);
+			});
+			posted.store(1, std::memory_order_release);
+		});
+
+		while (posted.load(std::memory_order_acquire) == 0) {
+			std::this_thread::yield();
+		}
+		// queueing must still have been executing (transitioned executing -> pending), so no duplicate flush_warp()
+		IRIS_ASSERT(w.flush_count.load(std::memory_order_acquire) == 1);
+
+		release.store(1, std::memory_order_release);
+		while (ran.load(std::memory_order_acquire) != 2) {
+			std::this_thread::yield();
+		}
+
+		worker.terminate();
+		worker.join();
+		while (w.poll()) {}
+	}
+
+	// 9. Held warp (preempt_guard_t) + poll() must release executing so subsequent queue_routine_post() flushes into poll_one()
+	{
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+		iris_async_worker_t<> worker(0);
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		{
+			warp_t w(worker);
+			typename warp_t::preempt_guard_t guard(w, 0);
+			IRIS_ASSERT(static_cast<bool>(guard));
+
+			size_t ran = 0;
+			w.queue_routine_post([&ran]() { ran++; });
+			while (w.poll()) {}
+			IRIS_ASSERT(ran == 1);
+
+			w.queue_routine_post([&ran]() { ran++; });
+			for (size_t i = 0; i < 16 && ran < 2; i++) {
+				worker.poll_one();
+			}
+			IRIS_ASSERT(ran == 2);
+		}
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
 }
