@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <future>
 #include <chrono>
+#include <stdexcept>
 using namespace iris;
 
 template <bool strand>
@@ -1177,6 +1178,8 @@ void review_regressions() {
 			worker.poll_one();
 		}
 		IRIS_ASSERT(ran == 4);
+		// drain the follow-up execute_t so queueing returns to idle before testing a fresh flush
+		while (worker.poll_one()) {}
 
 		w.queue_routine_post([&ran]() {
 			ran++;
@@ -1301,6 +1304,175 @@ void review_regressions() {
 				worker.poll_one();
 			}
 			IRIS_ASSERT(ran == 2);
+		}
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
+
+	// 10. Re-entrant poll() inside execute_internal() must not clobber outer executing -> idle
+	{
+		struct flush_track_warp_t : iris_warp_t<iris_async_worker_t<>, strand, flush_track_warp_t> {
+			explicit flush_track_warp_t(iris_async_worker_t<>& worker) : iris_warp_t<iris_async_worker_t<>, strand, flush_track_warp_t>(worker), flush_count(0) {}
+			void enter_warp() {}
+			void leave_warp() {}
+			size_t enter_join_warp() { return 0; }
+			size_t leave_join_warp() { return 0; }
+			void suspend_warp() {}
+			void resume_warp() {}
+			void flush_warp() { flush_count.fetch_add(1, std::memory_order_release); }
+			std::atomic<size_t> flush_count;
+		};
+
+		iris_async_worker_t<> worker(0);
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		{
+			flush_track_warp_t w(worker);
+			size_t ran = 0;
+
+			w.queue_routine_post([&w, &ran]() {
+				ran++;
+				IRIS_ASSERT(w.flush_count.load(std::memory_order_acquire) == 1);
+				while (w.template poll<false>()) {}
+				IRIS_ASSERT(ran == 2);
+				IRIS_ASSERT(w.flush_count.load(std::memory_order_acquire) == 1);
+
+				// outer execute_internal() is still running, so queueing must still be executing
+				w.queue_routine_post([&ran]() { ran++; });
+				IRIS_ASSERT(w.flush_count.load(std::memory_order_acquire) == 1);
+			});
+			w.queue_routine_post([&ran]() { ran++; });
+			IRIS_ASSERT(w.flush_count.load(std::memory_order_acquire) == 1);
+
+			IRIS_ASSERT(worker.poll_one());
+			IRIS_ASSERT(ran == 3);
+			while (w.poll()) {}
+		}
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
+
+	// 11. Held warp (preempt_guard_t) + exception in execute() must release queueing (non-empty and empty)
+	{
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+		iris_async_worker_t<> worker(0);
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		{
+			warp_t w(worker);
+			typename warp_t::preempt_guard_t guard(w, 0);
+			IRIS_ASSERT(static_cast<bool>(guard));
+
+			size_t ran = 0;
+			size_t caught = 0;
+
+			// Case A: throws with a remaining task in queue
+			w.queue_routine_post([]() { throw std::runtime_error("held_nonempty"); });
+			w.queue_routine_post([&ran]() { ran++; });
+			try {
+				worker.poll_one();
+			} catch (const std::runtime_error&) {
+				caught++;
+			}
+			IRIS_ASSERT(caught == 1 && ran == 0);
+			for (size_t i = 0; i < 16 && ran < 1; i++) {
+				worker.poll_one();
+			}
+			IRIS_ASSERT(ran == 1);
+			while (worker.poll_one()) {}
+
+			// Case B: throws when queue becomes empty; subsequent post must still flush
+			w.queue_routine_post([]() { throw std::runtime_error("held_empty"); });
+			try {
+				worker.poll_one();
+			} catch (const std::runtime_error&) {
+				caught++;
+			}
+			IRIS_ASSERT(caught == 2);
+
+			w.queue_routine_post([&ran]() { ran++; });
+			for (size_t i = 0; i < 16 && ran < 2; i++) {
+				worker.poll_one();
+			}
+			IRIS_ASSERT(ran == 2);
+			while (worker.poll_one()) {}
+		}
+
+		worker.terminate();
+		worker.join();
+		worker.make_current(~size_t(0));
+	}
+
+	// 12. Task yield() in poll() and yield()-then-throw in execute()/poll() must not assert or lose remaining tasks
+	{
+		using warp_t = iris_warp_t<iris_async_worker_t<>, strand>;
+		iris_async_worker_t<> worker(0);
+		size_t slot = worker.append(std::thread());
+		worker.start();
+		worker.make_current(slot);
+
+		{
+			warp_t w(worker);
+			size_t ran = 0;
+			size_t caught = 0;
+
+			// Case A: yield() then throw inside execute()
+			w.queue_routine_post([&w, &ran]() {
+				ran++;
+				w.yield();
+				throw std::runtime_error("execute_yield_throw");
+			});
+			w.queue_routine_post([&ran]() { ran++; });
+			try {
+				worker.poll_one();
+			} catch (const std::runtime_error&) {
+				caught++;
+			}
+			IRIS_ASSERT(caught == 1 && ran == 1);
+			for (size_t i = 0; i < 16 && ran < 2; i++) {
+				worker.poll_one();
+			}
+			IRIS_ASSERT(ran == 2);
+			while (worker.poll_one()) {}
+
+			// Case B: yield() returning normally inside poll()
+			w.queue_routine_post([&w, &ran]() {
+				ran++;
+				w.yield();
+			});
+			w.queue_routine_post([&ran]() { ran++; });
+			while (w.poll()) {}
+			IRIS_ASSERT(ran == 4);
+
+			// Case C: yield() then throw inside poll() with no pre-queued execute_t left in worker
+			w.suspend();
+			w.queue_routine_post([&w, &ran]() {
+				ran++;
+				w.yield();
+				throw std::runtime_error("poll_yield_throw");
+			});
+			w.queue_routine_post([&ran]() { ran++; });
+			while (worker.poll_one()) {}
+			try {
+				w.poll();
+			} catch (const std::runtime_error&) {
+				caught++;
+			}
+			IRIS_ASSERT(caught == 2 && ran == 5);
+			w.resume();
+			for (size_t i = 0; i < 16 && ran < 6; i++) {
+				worker.poll_one();
+			}
+			IRIS_ASSERT(ran == 6);
+			while (w.poll()) {}
 		}
 
 		worker.terminate();

@@ -286,7 +286,7 @@ namespace iris {
 		}
 
 		// initialize with specified priority, all tasks that runs on this warp will be scheduled with this priority
-		explicit iris_warp_t(async_worker_t& worker, size_t prior = 0) : async_worker(worker), priority(prior), stack_next_warp(nullptr) {
+		explicit iris_warp_t(async_worker_t& worker, size_t prior = 0) : async_worker(worker), priority(prior), stack_next_warp(nullptr), executing_depth(0) {
 			init_storage<strand>(worker.get_thread_count());
 
 			thread_warp.store(nullptr, std::memory_order_relaxed);
@@ -295,13 +295,14 @@ namespace iris {
 			queueing.store(queue_state_t::idle, std::memory_order_release);
 		}
 
-		iris_warp_t(iris_warp_t&& rhs) noexcept : async_worker(rhs.async_worker), priority(rhs.priority), stack_next_warp(rhs.stack_next_warp), storage(std::move(rhs.storage)) {
+		iris_warp_t(iris_warp_t&& rhs) noexcept : async_worker(rhs.async_worker), priority(rhs.priority), stack_next_warp(rhs.stack_next_warp), executing_depth(rhs.executing_depth), storage(std::move(rhs.storage)) {
 			thread_warp.store(rhs.thread_warp.load(std::memory_order_relaxed), std::memory_order_relaxed);
 			parallel_task_head.store(rhs.parallel_task_head.load(std::memory_order_relaxed), std::memory_order_relaxed);
 			suspend_count.store(rhs.suspend_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
 			queueing.store(rhs.queueing.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
 			rhs.stack_next_warp = nullptr;
+			rhs.executing_depth = 0;
 			rhs.thread_warp.store(nullptr, std::memory_order_relaxed);
 			rhs.parallel_task_head.store(nullptr, std::memory_order_relaxed);
 			rhs.suspend_count.store(0, std::memory_order_relaxed);
@@ -366,9 +367,10 @@ namespace iris {
 
 				get_current_internal() = stack_next_warp;
 				stack_next_warp = nullptr;
+				executing_depth = 0;
 				thread_warp.store(nullptr, std::memory_order_seq_cst);
 
-				if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
+				if (queueing.exchange(queue_state_t::idle, std::memory_order_seq_cst) == queue_state_t::pending) {
 					flush();
 				}
 
@@ -462,53 +464,9 @@ namespace iris {
 		static bool poll(iterator_t begin, iterator_t end) {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 
-			struct poll_suspend_guard_t {
-				iterator_t begin;
-				iterator_t cur;
-				bool active;
-				poll_suspend_guard_t(iterator_t b) noexcept : begin(b), cur(b), active(true) {}
-				void release() {
-					active = false;
-					for (iterator_t p = begin; p != cur; ++p) {
-						iris_warp_t& warp = *p;
-						warp.resume();
-					}
-				}
-				~poll_suspend_guard_t() noexcept {
-					if (active) {
-						for (iterator_t p = begin; p != cur; ++p) {
-							iris_warp_t& warp = *p;
-							warp.resume();
-						}
-					}
-				}
-			};
-
-			struct poll_join_guard_t {
-				iterator_t begin;
-				iterator_t cur;
-				bool active;
-				poll_join_guard_t(iterator_t b) noexcept : begin(b), cur(b), active(true) {}
-				void release(size_t& pending_count) {
-					active = false;
-					for (iterator_t p = begin; p != cur; ++p) {
-						iris_warp_t& warp = *p;
-						pending_count += warp.template invoke_leave_join_warp<iris_warp_t>();
-					}
-				}
-				~poll_join_guard_t() noexcept {
-					if (active) {
-						for (iterator_t p = begin; p != cur; ++p) {
-							iris_warp_t& warp = *p;
-							warp.template invoke_leave_join_warp<iris_warp_t>();
-						}
-					}
-				}
-			};
-
 			while (true) {
 				// suspend all warps so we can take over tasks
-				poll_suspend_guard_t suspend_guard(begin);
+				poll_suspend_guard_t<iterator_t> suspend_guard(begin);
 				for (iterator_t p = begin; p != end; ++p) {
 					iris_warp_t& warp = *p;
 					warp.suspend();
@@ -518,7 +476,7 @@ namespace iris {
 				size_t pending_count = 0;
 				size_t executing_count = 0;
 
-				poll_join_guard_t join_guard(begin);
+				poll_join_guard_t<iterator_t> join_guard(begin);
 				for (iterator_t p = begin; p != end; ++p) {
 					iris_warp_t& warp = *p;
 					pending_count += warp.template invoke_enter_join_warp<iris_warp_t>();
@@ -534,19 +492,10 @@ namespace iris {
 							pending_count++;
 							executing_count++;
 							warp.execute_parallel();
-							struct poll_release_guard_t {
-								iris_warp_t& warp;
-								bool active;
-								poll_release_guard_t(iris_warp_t& w, bool a) noexcept : warp(w), active(a) {}
-								~poll_release_guard_t() noexcept {
-									if (active && iris_warp_t::get_current_internal() == &warp) {
-										queue_state_t expected = queue_state_t::executing;
-										warp.queueing.compare_exchange_strong(expected, queue_state_t::idle, std::memory_order_acq_rel, std::memory_order_relaxed);
-									}
-								}
-							} release_guard(warp, !preempt_guard.is_preempted());
+							poll_release_guard_t release_guard(warp, preempt_guard);
 							// execute remaining
 							warp.template execute_internal<strand, true>();
+							release_guard.complete();
 							break;
 						}
 					} else {
@@ -605,6 +554,141 @@ namespace iris {
 		}
 
 	protected:
+		template <typename iterator_t>
+		struct poll_suspend_guard_t {
+			explicit poll_suspend_guard_t(iterator_t b) noexcept : begin(b), cur(b), active(true) {}
+
+			void release() {
+				active = false;
+				for (iterator_t p = begin; p != cur; ++p) {
+					iris_warp_t& warp = *p;
+					warp.resume();
+				}
+			}
+
+			~poll_suspend_guard_t() noexcept {
+				if (active) {
+					for (iterator_t p = begin; p != cur; ++p) {
+						iris_warp_t& warp = *p;
+						warp.resume();
+					}
+				}
+			}
+
+			iterator_t begin;
+			iterator_t cur;
+			bool active;
+		};
+
+		template <typename iterator_t>
+		struct poll_join_guard_t {
+			explicit poll_join_guard_t(iterator_t b) noexcept : begin(b), cur(b), active(true) {}
+
+			void release(size_t& pending_count) {
+				active = false;
+				for (iterator_t p = begin; p != cur; ++p) {
+					iris_warp_t& warp = *p;
+					pending_count += warp.template invoke_leave_join_warp<iris_warp_t>();
+				}
+			}
+
+			~poll_join_guard_t() noexcept {
+				if (active) {
+					for (iterator_t p = begin; p != cur; ++p) {
+						iris_warp_t& warp = *p;
+						warp.template invoke_leave_join_warp<iris_warp_t>();
+					}
+				}
+			}
+
+			iterator_t begin;
+			iterator_t cur;
+			bool active;
+		};
+
+		struct execute_internal_guard_t {
+			explicit execute_internal_guard_t(iris_warp_t& w) noexcept : warp(w), armed(true) {
+				++warp.executing_depth;
+			}
+
+			~execute_internal_guard_t() noexcept {
+				if (iris_warp_t::get_current_internal() == &warp) {
+					IRIS_ASSERT(warp.executing_depth != 0);
+					--warp.executing_depth;
+					if (armed && !warp.storage.empty()) {
+						warp.queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
+					}
+				}
+			}
+
+			iris_warp_t& warp;
+			bool armed;
+		};
+
+		struct poll_release_guard_t {
+			poll_release_guard_t(iris_warp_t& w, preempt_guard_t& pg) noexcept : warp(w), preempt_guard(pg), unwound(true) {}
+
+			void complete() noexcept {
+				unwound = false;
+			}
+
+			~poll_release_guard_t() noexcept {
+				if (iris_warp_t::get_current_internal() != &warp) {
+					preempt_guard.cleanup();
+					if (unwound) {
+						warp.flush();
+					}
+				} else if (!preempt_guard.is_preempted() && warp.executing_depth == 0) {
+					queue_state_t expected = queue_state_t::executing;
+					warp.queueing.compare_exchange_strong(expected, queue_state_t::idle, std::memory_order_seq_cst, std::memory_order_relaxed);
+				}
+			}
+
+			iris_warp_t& warp;
+			preempt_guard_t& preempt_guard;
+			bool unwound;
+		};
+
+		struct execute_cleanup_guard_t {
+			execute_cleanup_guard_t(iris_warp_t& w, preempt_guard_t& pg) noexcept : warp(w), preempt_guard(pg), active(true) {}
+
+			void release() noexcept(noexcept(std::declval<iris_warp_t>().flush())) {
+				active = false;
+				cleanup();
+			}
+
+			~execute_cleanup_guard_t() noexcept {
+				if (active) {
+					cleanup();
+				}
+			}
+
+		private:
+			void cleanup() noexcept(noexcept(std::declval<iris_warp_t>().flush())) {
+				bool preempted = preempt_guard.is_preempted();
+				preempt_guard.cleanup();
+				if (preempted) {
+					if (!warp.yield()) {
+						// already yielded? try to repost me to process remaining tasks.
+						warp.flush();
+					}
+				} else if (iris_warp_t::get_current_internal() != &warp) {
+					// already yielded while entered as current? repost to process remaining tasks.
+					warp.flush();
+				} else if (warp.executing_depth == 0) {
+					// entered while already current (e.g. a warp held by a long-lived
+					// preempt_guard_t): release 'executing' so subsequent pushes flush.
+					if (warp.queueing.exchange(queue_state_t::idle, std::memory_order_seq_cst) == queue_state_t::pending) {
+						warp.flush();
+					}
+				}
+			}
+
+			iris_warp_t& warp;
+			preempt_guard_t& preempt_guard;
+			bool active;
+		};
+
 		bool has_parallel_task() const noexcept {
 			return parallel_task_head.load(std::memory_order_seq_cst) != nullptr;
 		}
@@ -743,21 +827,13 @@ namespace iris {
 		typename std::enable_if<enable_strand>::type execute_internal() {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 
-			struct exception_requeue_guard_t {
-				iris_warp_t& warp;
-				bool armed;
-				explicit exception_requeue_guard_t(iris_warp_t& w) noexcept : warp(w), armed(true) {}
-				~exception_requeue_guard_t() noexcept {
-					if (armed && iris_warp_t::get_current_internal() == &warp && !warp.storage.empty()) {
-						warp.queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
-					}
-				}
-			} exception_guard(*this);
+			iris_warp_t** warp_ptr = &get_current_internal();
+			IRIS_ASSERT(*warp_ptr == this);
+			execute_internal_guard_t exception_guard(*this);
 
 			// mark for queueing, avoiding flush me more than once.
 			queueing.store(queue_state_t::executing, std::memory_order_release);
-			iris_warp_t** warp_ptr = &get_current_internal();
-			IRIS_ASSERT(*warp_ptr == this);
+			std::atomic_thread_fence(std::memory_order_seq_cst);
 
 			size_t execute_counter;
 			do {
@@ -811,21 +887,13 @@ namespace iris {
 		typename std::enable_if<!enable_strand>::type execute_internal() {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 
-			struct exception_requeue_guard_t {
-				iris_warp_t& warp;
-				bool armed;
-				explicit exception_requeue_guard_t(iris_warp_t& w) noexcept : warp(w), armed(true) {}
-				~exception_requeue_guard_t() noexcept {
-					if (armed && iris_warp_t::get_current_internal() == &warp && !warp.storage.empty()) {
-						warp.queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
-					}
-				}
-			} exception_guard(*this);
+			iris_warp_t** warp_ptr = &get_current_internal();
+			IRIS_ASSERT(*warp_ptr == this);
+			execute_internal_guard_t exception_guard(*this);
 
 			// mark for queueing, avoiding flush me more than once.
 			queueing.store(queue_state_t::executing, std::memory_order_release);
-			iris_warp_t** warp_ptr = &get_current_internal();
-			IRIS_ASSERT(*warp_ptr == this);
+			std::atomic_thread_fence(std::memory_order_seq_cst);
 
 			// execute tasks in queue_buffer until suspended 
 			std::vector<queue_buffer_t>& queue_buffers = storage.queue_buffers;
@@ -895,25 +963,9 @@ namespace iris {
 					execute_parallel();
 
 					if (!is_suspended()) { // double check for suspend_count
+						execute_cleanup_guard_t cleanup_guard(*this, preempt_guard);
 						execute_internal<enable_strand, force>();
-						
-						bool preempted = preempt_guard.is_preempted();
-						preempt_guard.cleanup();
-						if (preempted) {
-							if (!yield()) {
-								// already yielded? try to repost me to process remaining tasks.
-								flush();
-							}
-						} else if (get_current_internal() != this) {
-							// already yielded while entered as current? repost to process remaining tasks.
-							flush();
-						} else {
-							// entered while already current (e.g. a warp held by a long-lived
-							// preempt_guard_t): release 'executing' so subsequent pushes flush.
-							if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
-								flush();
-							}
-						}
+						cleanup_guard.release();
 					} else {
 						queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
 						if (!preempt_guard.is_preempted() && !is_suspended()) {
@@ -954,6 +1006,7 @@ namespace iris {
 		void flush() {
 			// if current state is executing, the executing routine will reinvoke flush() if it detected pending state while exiting
 			// so we just need to queue a flush routine as soon as current state is idle
+			std::atomic_thread_fence(std::memory_order_seq_cst);
 			if (queueing.load(std::memory_order_acquire) != queue_state_t::pending) {
 				if (queueing.exchange(queue_state_t::pending, std::memory_order_seq_cst) == queue_state_t::idle) {
 					invoke_flush_warp<iris_warp_t>();
@@ -1019,6 +1072,7 @@ namespace iris {
 		//      the same cache line.
 		size_t _cacheline_paddings[6];
 		/* alignas(default_cache_line_size) */ iris_warp_t* stack_next_warp;
+		size_t executing_depth;
 		std::atomic<iris_warp_t**> thread_warp; // save the running thread warp address.
 		std::atomic<size_t> suspend_count; // current suspend count
 		std::atomic<queue_state_t> queueing; // is flush request sent to async_worker? 0 : not yet, 1 : yes, 2 : is to flush right away.
