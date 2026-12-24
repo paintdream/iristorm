@@ -1504,9 +1504,9 @@ namespace iris {
 		static constexpr size_t counter_limit = element_count * (size_t(1) << (sizeof(size_t) * 8 - 1 - iris_log2<element_count>::value));
 		static_assert((counter_limit & (size_t(1) << (sizeof(size_t) * 8 - 1))) != 0, "not max limit!");
 
-		explicit iris_queue_t(const node_allocator_t& alloc, size_t init_count = 0) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : node_allocator_t(alloc), iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(init_count), push_count(init_count), pop_count(init_count), ring_buffer(node_allocator_t::allocate(element_count)) {}
+		explicit iris_queue_t(const node_allocator_t& alloc, size_t init_count = 0) : node_allocator_t(alloc), iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(init_count), push_count(init_count), pop_count(init_count), ring_buffer(node_allocator_t::allocate(element_count)) {}
 
-		explicit iris_queue_t(size_t init_count = 0) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(init_count), push_count(init_count), pop_count(init_count), ring_buffer(node_allocator_t::allocate(element_count)) {}
+		explicit iris_queue_t(size_t init_count = 0) : iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(init_count), push_count(init_count), pop_count(init_count), ring_buffer(node_allocator_t::allocate(element_count)) {}
 
 		iris_queue_t(const iris_queue_t& rhs) = delete;
 		iris_queue_t(iris_queue_t&& rhs) noexcept : node_allocator_t(std::move(static_cast<node_allocator_t&>(rhs))), iris_spsc_shadow_t<enable_memory_fence && enable_spsc_optimize>(rhs), push_count(rhs.push_count.load_relaxed()), pop_count(rhs.pop_count.load_relaxed()), ring_buffer(rhs.ring_buffer) {
@@ -1552,7 +1552,7 @@ namespace iris {
 		}
 
 		template <typename input_element_t>
-		element_t* push(input_element_t&& t) noexcept(noexcept(element_t(std::forward<input_element_t>(t)))) {
+		element_t* push(input_element_t&& t) {
 			auto in_guard = in_fence();
 
 			const size_t w = push_count.load_relaxed();
@@ -1598,7 +1598,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t push(iterator_t from, iterator_t to) noexcept(noexcept(element_t(*from))) {
+		iterator_t push(iterator_t from, iterator_t to) {
 			auto guard = in_fence();
 			const size_t w = push_count.load_relaxed();
 			const size_t r = pop_count.load_acquire();
@@ -1700,7 +1700,7 @@ namespace iris {
 		// elements back on the producer side: large trivially-copyable runs go
 		// through NT stores. falls back to push(from, to) otherwise.
 		template <typename iterator_t>
-		iterator_t push_stream(iterator_t from, iterator_t to) noexcept(noexcept(element_t(*from))) {
+		iterator_t push_stream(iterator_t from, iterator_t to) {
 			auto guard = in_fence();
 			const size_t w = push_count.load_relaxed();
 			const size_t r = pop_count.load_acquire();
@@ -1738,7 +1738,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t copy(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(*reinterpret_cast<element_t*>(&ring_buffer[0]) = *from)) {
+		iterator_t copy(iterator_t from, iterator_t to, size_t offset) {
 			auto guard = in_fence();
 			const size_t w = push_count.load_relaxed();
 			const size_t r = pop_count.load_acquire();
@@ -1768,7 +1768,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t move(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(*reinterpret_cast<element_t*>(&ring_buffer[0]) = std::move(*from))) {
+		iterator_t move(iterator_t from, iterator_t to, size_t offset) {
 			auto guard = in_fence();
 			const size_t w = push_count.load_relaxed();
 			const size_t r = pop_count.load_acquire();
@@ -1798,7 +1798,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t pop(iterator_t from, iterator_t to) noexcept(noexcept(*from++ = std::move(*reinterpret_cast<element_t*>(&ring_buffer[0])))) {
+		iterator_t pop(iterator_t from, iterator_t to) {
 			auto guard = out_fence();
 			const size_t r = pop_count.load_relaxed();
 			const size_t w = push_count.load_acquire();
@@ -1947,7 +1947,7 @@ namespace iris {
 		}
 
 		template <typename operation_t>
-		typename std::enable_if<std::is_constructible<std::function<void(element_t*, size_t)>, operation_t>::value>::type for_each(operation_t&& op) noexcept(noexcept(op(std::declval<element_t*>(), 0))) {
+		typename std::enable_if<std::is_constructible<std::function<void(element_t*, size_t)>, operation_t>::value>::type for_each(operation_t&& op) {
 			auto guard = out_fence();
 
 			const size_t r = pop_count.load_relaxed();
@@ -1974,7 +1974,7 @@ namespace iris {
 		}
 
 		template <typename operation_t>
-		typename std::enable_if<std::is_constructible<std::function<void(element_t&)>, operation_t>::value>::type for_each(operation_t&& op) noexcept(noexcept(op(std::declval<element_t&>()))) {
+		typename std::enable_if<std::is_constructible<std::function<void(element_t&)>, operation_t>::value>::type for_each(operation_t&& op) {
 			auto guard = out_fence();
 
 			const size_t r = pop_count.load_relaxed();
@@ -2000,7 +2000,7 @@ namespace iris {
 		}
 
 		template <typename operation_t>
-		typename std::enable_if<std::is_constructible<std::function<void(const element_t*, size_t)>, operation_t>::value>::type for_each(operation_t&& op) const noexcept(noexcept(op(std::declval<const element_t*>(), 0))) {
+		typename std::enable_if<std::is_constructible<std::function<void(const element_t*, size_t)>, operation_t>::value>::type for_each(operation_t&& op) const {
 			auto guard = out_fence();
 
 			const size_t r = pop_count.load_relaxed();
@@ -2027,7 +2027,7 @@ namespace iris {
 		}
 
 		template <typename operation_t>
-		typename std::enable_if<std::is_constructible<std::function<void(const element_t&)>, operation_t>::value>::type for_each(operation_t&& op) const noexcept(noexcept(op(std::declval<const element_t&>()))) {
+		typename std::enable_if<std::is_constructible<std::function<void(const element_t&)>, operation_t>::value>::type for_each(operation_t&& op) const {
 			auto guard = out_fence();
 
 			const size_t r = pop_count.load_relaxed();
@@ -2329,7 +2329,7 @@ namespace iris {
 		iris_queue_list_t(const iris_queue_list_t& rhs) = delete;
 		iris_queue_list_t& operator = (const iris_queue_list_t& rhs) = delete;
 
-		explicit iris_queue_list_t(const node_allocator_t& allocator) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : node_allocator_t(allocator), push_head(nullptr), pop_head(nullptr) {
+		explicit iris_queue_list_t(const node_allocator_t& allocator) : node_allocator_t(allocator), push_head(nullptr), pop_head(nullptr) {
 			node_t* p = node_allocator_t::allocate(1);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), 0);
 			push_head.store_relaxed(p);
@@ -2337,7 +2337,7 @@ namespace iris {
 			iterator_counter = element_count;
 		}
 
-		iris_queue_list_t() noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : push_head(nullptr), pop_head(nullptr) {
+		iris_queue_list_t() : push_head(nullptr), pop_head(nullptr) {
 			node_t* p = node_allocator_t::allocate(1);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), 0);
 			push_head.store_relaxed(p);
@@ -2406,7 +2406,7 @@ namespace iris {
 		}
 
 		template <typename input_element_t>
-		element_t* push(input_element_t&& t) noexcept(noexcept(std::declval<node_t>().push(std::forward<input_element_t>(t)))) {
+		element_t* push(input_element_t&& t) {
 			auto guard = in_fence();
 
 			// push into the current node; on full, chain a new node and retry there.
@@ -2421,7 +2421,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t push(iterator_t from, iterator_t to) noexcept(noexcept(std::declval<node_t>().push(from, to))) {
+		iterator_t push(iterator_t from, iterator_t to) {
 			auto guard = in_fence();
 			from = push_head.load_relaxed()->push(from, to);
 
@@ -2436,7 +2436,7 @@ namespace iris {
 		// SPSC streaming bulk push, see iris_queue_t::push_stream for the contract:
 		// the producer side will never read these elements back.
 		template <typename iterator_t>
-		iterator_t push_stream(iterator_t from, iterator_t to) noexcept(noexcept(std::declval<node_t>().push_stream(from, to))) {
+		iterator_t push_stream(iterator_t from, iterator_t to) {
 			auto guard = in_fence();
 			from = push_head.load_relaxed()->push_stream(from, to);
 
@@ -2449,7 +2449,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t copy(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(std::declval<node_t>().copy(from, to, offset))) {
+		iterator_t copy(iterator_t from, iterator_t to, size_t offset) {
 			node_t* tail = push_head.load_acquire();
 			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				if (node_t::diff_counter(p->end_index(), offset) > 0) {
@@ -2471,7 +2471,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t move(iterator_t from, iterator_t to, size_t offset) noexcept(noexcept(std::declval<node_t>().move(from, to, offset))) {
+		iterator_t move(iterator_t from, iterator_t to, size_t offset) {
 			node_t* tail = push_head.load_acquire();
 			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
 				if (node_t::diff_counter(p->end_index(), offset) > 0) {
@@ -2547,7 +2547,7 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t pop(iterator_t from, iterator_t to) noexcept(noexcept(std::declval<node_t>().pop(from, to))) {
+		iterator_t pop(iterator_t from, iterator_t to) {
 			auto guard = out_fence();
 
 			while (true) {
@@ -2753,7 +2753,7 @@ namespace iris {
 		}
 
 		template <typename operation_t>
-		void for_each(operation_t&& op) noexcept(noexcept(std::declval<node_t>().for_each(op))) {
+		void for_each(operation_t&& op) {
 			auto guard = out_fence();
 			node_t* tail = push_head.load_acquire();
 			for (node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
@@ -2764,7 +2764,7 @@ namespace iris {
 		}
 
 		template <typename operation_t>
-		void for_each(operation_t&& op) const noexcept(noexcept(std::declval<const node_t>().for_each(op))) {
+		void for_each(operation_t&& op) const {
 			auto guard = out_fence();
 			const node_t* tail = push_head.load_acquire();
 			for (const node_t* p = pop_head.load_relaxed(); p != nullptr; ) {
@@ -3045,11 +3045,11 @@ namespace iris {
 		iris_queue_quick_list_t(const iris_queue_quick_list_t& rhs) = delete;
 		iris_queue_quick_list_t& operator = (const iris_queue_quick_list_t& rhs) = delete;
 
-		explicit iris_queue_quick_list_t(const node_allocator_t& allocator) noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(allocator), address_to_nodes(allocator), nodes(allocator) {
+		explicit iris_queue_quick_list_t(const node_allocator_t& allocator) : base_t(allocator), address_to_nodes(allocator), nodes(allocator) {
 			node_insert(base_t::pop_head.load_relaxed());
 		}
 
-		iris_queue_quick_list_t() noexcept(noexcept(std::declval<node_allocator_t>().allocate(1))) : base_t(), address_to_nodes(), nodes() {
+		iris_queue_quick_list_t() : base_t(), address_to_nodes(), nodes() {
 			node_insert(base_t::pop_head.load_relaxed());
 		}
 		
@@ -3184,7 +3184,7 @@ namespace iris {
 		}
 
 		// acquire an element from pool or by allocating a new one
-		element_t acquire() noexcept(noexcept(std::declval<interface_t>().template acquire_element<element_t>()) && noexcept(std::declval<queue_t>().pop())) {
+		element_t acquire() {
 			auto guard = out_fence();
 
 			if (queue.empty()) {
@@ -3201,7 +3201,7 @@ namespace iris {
 		}
 
 		// release an element to pool, or destroy it if pool is already full
-		void release(element_t&& element) noexcept(noexcept(std::declval<interface_t>().template release_element<element_t>(std::declval<element_t>())) && noexcept(std::declval<queue_t>().push(std::declval<element_t>()))) {
+		void release(element_t&& element) {
 			auto guard = in_fence();
 
 			if (pooled_count.load(std::memory_order_relaxed) < max_size) {
@@ -3227,12 +3227,12 @@ namespace iris {
 	// frame adapter for iris_queue_list_t
 	template <typename queue_t, size_t block_size = default_block_size, template <typename...> class allocator_t = iris_default_block_allocator_t>
 	struct iris_queue_frame_t : protected enable_in_out_fence_t<> {
-		explicit iris_queue_frame_t(queue_t& q) noexcept : queue(q), barrier(q.end()) {}
+		explicit iris_queue_frame_t(queue_t& q) : queue(q), barrier(q.end()) {}
 
 		using iterator = typename queue_t::iterator;
 		using const_iterator = typename queue_t::const_iterator;
 
-		iterator begin() noexcept(noexcept(std::declval<queue_t>().begin())) {
+		iterator begin() noexcept {
 			return queue.begin();
 		}
 
@@ -3240,7 +3240,7 @@ namespace iris {
 			return barrier;
 		}
 
-		const_iterator begin() const noexcept(noexcept(std::declval<queue_t>().begin())) {
+		const_iterator begin() const noexcept {
 			return queue.begin();
 		}
 
@@ -3259,13 +3259,13 @@ namespace iris {
 		}
 
 		template <typename iterator_t>
-		iterator_t pop(iterator_t from, iterator_t to) noexcept {
+		iterator_t pop(iterator_t from, iterator_t to) {
 			auto guard = out_fence();
 			return queue.pop(from, to);
 		}
 
 		// acquire a frame, returns true on success, or false when there is no frame prepared
-		bool acquire() noexcept(noexcept(std::declval<queue_t>().pop(1))) {
+		bool acquire() noexcept {
 			auto guard = out_fence();
 			queue.pop(barrier - begin());
 
@@ -3281,7 +3281,7 @@ namespace iris {
 		}
 
 		// release a frame
-		void release() noexcept(noexcept(iris_queue_list_t<iterator, allocator_t>().push(std::declval<iterator>()))) {
+		void release() {
 			auto guard = in_fence();
 			frames.push(queue.end());
 		}
@@ -3397,7 +3397,7 @@ namespace iris {
 
 		// only support const for_each
 		template <typename operation_t>
-		void for_each(operation_t&& op) const noexcept(noexcept(std::declval<const typename storage_t::node_t>().for_each(op))) {
+		void for_each(operation_t&& op) const {
 			auto guard = storage_t::out_fence();
 			const typename storage_t::node_t* tail = storage_t::push_head.load_relaxed();
 			for (const typename storage_t::node_t* p = storage_t::pop_head.load_relaxed(); p != nullptr; ) {

@@ -233,17 +233,17 @@ namespace iris {
 		// completion: user code no longer receives a reference directly tied to
 		// the coroutine frame.
 		template <typename func_t, typename type_t = return_t>
-		typename std::enable_if<std::is_void_v<type_t>, iris_coroutine_t&>::type then(func_t&& func) noexcept(noexcept(std::declval<iris_coroutine_t&>().complete(std::declval<function_t<void()>>()))) {
+		typename std::enable_if<std::is_void_v<type_t>, iris_coroutine_t&>::type then(func_t&& func) {
 			function_t<void()> callback(std::forward<func_t>(func));
-			return complete([callback = std::move(callback)](void*) mutable noexcept(noexcept(callback())) {
+			return complete([callback = std::move(callback)](void*) mutable {
 				callback();
 			});
 		}
 
 		template <typename func_t, typename type_t = return_t>
-		typename std::enable_if<!std::is_void_v<type_t>, iris_coroutine_t&>::type then(func_t&& func) noexcept(noexcept(std::declval<iris_coroutine_t&>().complete(std::declval<function_t<void(return_t)>>()))) {
+		typename std::enable_if<!std::is_void_v<type_t>, iris_coroutine_t&>::type then(func_t&& func) {
 			function_t<void(return_t)> callback(std::forward<func_t>(func));
-			return complete([callback = std::move(callback)](void*, return_t&& value) mutable noexcept(noexcept(callback(std::declval<return_t>()))) {
+			return complete([callback = std::move(callback)](void*, return_t&& value) mutable {
 				callback(return_t(std::move(value)));
 			});
 		}
@@ -272,7 +272,7 @@ namespace iris {
 		}
 
 		// run coroutine immediately
-		void run() noexcept(noexcept(std::declval<std::coroutine_handle<promise_type>>().resume())) {
+		void run() {
 			IRIS_ASSERT(handle);
 			std::coroutine_handle<promise_type> execute_handle(std::move(handle));
 			handle = std::coroutine_handle<promise_type>();
@@ -538,7 +538,7 @@ namespace iris {
 			if (caller != nullptr) {
 				// notice that the condition `caller != target` holds
 				// so we can use `post` to skip self-queueing check
-				caller->queue_routine_post([handle = std::exchange(resume_handle, std::coroutine_handle<>()), fiber]() mutable noexcept(noexcept(resume_handle.resume())) {
+				caller->queue_routine_post([handle = std::exchange(resume_handle, std::coroutine_handle<>()), fiber]() mutable {
 					// Locals (not the enclosing captures): MSVC cannot reference
 					// an enclosing lambda's captures from a nested lambda.
 					auto h = handle;
@@ -550,7 +550,7 @@ namespace iris {
 				// otherwise dispatch to thread pool
 				// notice that we mustn't call handle.resume() directly
 				// since it may blocks execution of current warp
-				target->get_async_worker().queue([handle = std::exchange(resume_handle, std::coroutine_handle<>()), fiber]() mutable noexcept(noexcept(resume_handle.resume())) {
+				target->get_async_worker().queue([handle = std::exchange(resume_handle, std::coroutine_handle<>()), fiber]() mutable {
 					auto h = handle;
 					const char* f = fiber;
 					IRIS_PROFILE_COROUTINE_RESUME(h, f);
@@ -639,11 +639,11 @@ namespace iris {
 			std::swap(parallel_other, parallel_target);
 
 			if (parallel_target) {
-				target->queue_routine_parallel_post([this, handle = std::move(handle)]() mutable noexcept(noexcept(handle.resume())) {
+				target->queue_routine_parallel_post([this, handle = std::move(handle)]() mutable {
 					handler(std::move(handle));
 				});
 			} else {
-				target->queue_routine_post([this, handle = std::move(handle)]() mutable noexcept(noexcept(handle.resume())) {
+				target->queue_routine_post([this, handle = std::move(handle)]() mutable {
 					handler(std::move(handle));
 				});
 			}
@@ -732,7 +732,7 @@ namespace iris {
 			for (; p != end_it; ++p) {
 				warp_t* target = &(*p);
 
-				target->queue_routine_post([shared_state, target]() mutable noexcept(noexcept(handle.resume())) {
+				target->queue_routine_post([shared_state, target]() mutable {
 					// taken and go execute
 					auto h = shared_state->handle.exchange(std::coroutine_handle<>(), std::memory_order_acq_rel);
 					if (h) {
@@ -804,7 +804,7 @@ namespace iris {
 		static void dispatch_on(async_worker_t& worker, info_t&& info) {
 			const char* fiber = info.coro_identifier;
 			if constexpr (std::is_same_v<warp_t, void>) {
-				worker.queue([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
+				worker.queue([handle = std::move(info.handle), fiber]() mutable {
 					// Locals (not the enclosing captures): MSVC cannot reference
 					// an enclosing lambda's captures from a nested lambda.
 					auto h = handle;
@@ -815,14 +815,14 @@ namespace iris {
 			} else {
 				warp_t* target = info.warp;
 				if (target == nullptr) {
-					worker.queue([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
+					worker.queue([handle = std::move(info.handle), fiber]() mutable {
 						auto h = handle;
 						const char* f = fiber;
 						IRIS_PROFILE_COROUTINE_RESUME(h, f);
 						h.resume();
 					});
 				} else {
-					target->queue_routine_post([handle = std::move(info.handle), fiber]() mutable noexcept(noexcept(info.handle.resume())) {
+					target->queue_routine_post([handle = std::move(info.handle), fiber]() mutable {
 						auto h = handle;
 						const char* f = fiber;
 						IRIS_PROFILE_COROUTINE_RESUME(h, f);

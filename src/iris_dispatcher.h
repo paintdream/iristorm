@@ -279,7 +279,7 @@ namespace iris {
 		typename std::enable_if<s>::type init_storage(size_t thread_count) noexcept {}
 
 		template <bool s>
-		typename std::enable_if<!s>::type init_storage(size_t thread_count) noexcept(noexcept(std::declval<iris_warp_t>().storage.queue_buffers.resize(thread_count))) {
+		typename std::enable_if<!s>::type init_storage(size_t thread_count) {
 			thread_count = std::max(thread_count, size_t(1));
 			storage.queue_buffers.resize(thread_count);
 			storage.queue_versions.resize(thread_count);
@@ -360,7 +360,7 @@ namespace iris {
 		}
 
 		// yield execution atomically, returns true on success.
-		bool yield() noexcept(noexcept(std::declval<iris_warp_t>().flush())) {
+		bool yield() {
 			iris_warp_t** exp = &get_current_internal();
 			if (*exp == this && thread_warp.load(std::memory_order_acquire) == exp) {
 				invoke_leave_warp<iris_warp_t>();
@@ -396,7 +396,7 @@ namespace iris {
 
 		// allows all tasks preemptions, stacked with internally counting.
 		// returns true on final resume.
-		bool resume() noexcept(noexcept(std::declval<iris_warp_t>().flush())) {
+		bool resume() {
 			bool ret = suspend_count.fetch_sub(1, std::memory_order_seq_cst) == 1;
 
 			if (ret) {
@@ -413,8 +413,7 @@ namespace iris {
 
 		// send task to this warp. call it directly if we are on warp.
 		template <typename callable_t>
-		void queue_routine(callable_t&& func) noexcept(noexcept(func()) &&
-			noexcept(std::declval<iris_warp_t>().template push<strand>(std::forward<callable_t>(func)))) {
+		void queue_routine(callable_t&& func) {
 
 			// can be executed immediately?
 			// try to acquire execution, if it fails, just go posting
@@ -428,7 +427,7 @@ namespace iris {
 
 		// send task to warp indicated by warp. always post it to queue.
 		template <typename callable_t>
-		void queue_routine_post(callable_t&& func) noexcept(noexcept(std::declval<iris_warp_t>().template push<strand>(std::forward<callable_t>(func)))) {
+		void queue_routine_post(callable_t&& func) {
 			if (!strand && async_worker.get_current_thread_index() == ~size_t(0)) {
 				async_worker.queue(external_t<typename std::decay<callable_t>::type>(*this, std::forward<callable_t>(func)), priority);
 			} else {
@@ -647,7 +646,7 @@ namespace iris {
 		struct execute_cleanup_guard_t {
 			execute_cleanup_guard_t(iris_warp_t& w, preempt_guard_t& pg) noexcept : warp(w), preempt_guard(pg), active(true) {}
 
-			void release() noexcept(noexcept(std::declval<iris_warp_t>().flush())) {
+			void release() {
 				active = false;
 				cleanup();
 			}
@@ -659,7 +658,7 @@ namespace iris {
 			}
 
 		private:
-			void cleanup() noexcept(noexcept(std::declval<iris_warp_t>().flush())) {
+			void cleanup() {
 				bool preempted = preempt_guard.is_preempted();
 				preempt_guard.cleanup();
 				if (preempted) {
@@ -947,7 +946,7 @@ namespace iris {
 		}
 
 		template <bool enable_strand, bool force>
-		void execute() noexcept(noexcept(std::declval<iris_warp_t>().template execute_internal<enable_strand, force>())) {
+		void execute() {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 
 			if (!is_suspended()) {
@@ -1348,7 +1347,7 @@ namespace iris {
 		template <typename callback_t>
 		struct alignas(sizeof(size_t) * 8) task_t : task_base_t {
 			template <typename func_t>
-			task_t(func_t&& func, task_t* n, size_t index) noexcept(noexcept(callback_t(std::forward<func_t>(func))))
+			task_t(func_t&& func, task_t* n, size_t index)
 				: task(std::forward<func_t>(func)), task_base_t(n, &task_t::execute, index) {}
 
 			struct task_guard_t {

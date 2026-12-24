@@ -220,7 +220,7 @@ namespace iris {
 		}
 
 		template <bool right_skew, typename query_key_t, typename queryer_t>
-		bool query(query_key_t&& target_key, queryer_t&& queryer) noexcept(noexcept(queryer(std::declval<iris_tree_t&>()))) {
+		bool query(query_key_t&& target_key, queryer_t&& queryer) {
 			for (iris_tree_t* p = this; p != nullptr; p = (right_skew ? p->right_node : p->left_node)) {
 				if (!queryer(*p)) {
 					return false;
@@ -247,18 +247,18 @@ namespace iris {
 		}
 
 		template <bool right_skew, typename query_key_t, typename queryer_t>
-		bool query(query_key_t&& target_key, queryer_t&& queryer) const noexcept(noexcept(queryer(std::declval<const iris_tree_t&>()))) {
+		bool query(query_key_t&& target_key, queryer_t&& queryer) const {
 			return const_cast<iris_tree_t*>(this)->template query<right_skew>(std::forward<query_key_t>(target_key), std::forward<queryer_t>(queryer));
 		}
 
 		template <bool right_skew, typename query_key_t, typename queryer_t, typename culler_t>
-		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) noexcept(noexcept(queryer(std::declval<iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>())) && std::is_nothrow_constructible<key_t, query_key_t&&>::value) {
+		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) {
 			key_t local_key(std::forward<query_key_t>(target_key));
 			return query_culled<right_skew>(local_key, queryer, culler);
 		}
 
 		template <bool right_skew, typename query_key_t, typename queryer_t, typename culler_t>
-		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) const noexcept(noexcept(queryer(std::declval<const iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>())) && std::is_nothrow_constructible<key_t, query_key_t&&>::value) {
+		bool query(query_key_t&& target_key, queryer_t&& queryer, culler_t&& culler) const {
 			return const_cast<iris_tree_t*>(this)->template query<right_skew>(std::forward<query_key_t>(target_key), std::forward<queryer_t>(queryer), std::forward<culler_t>(culler));
 		}
 
@@ -370,7 +370,7 @@ namespace iris {
 
 	protected:
 		template <bool right_skew, typename queryer_t, typename culler_t>
-		bool query_culled(key_t& target_key, queryer_t& queryer, culler_t& culler) noexcept(noexcept(queryer(std::declval<iris_tree_t&>())) && noexcept(culler(std::declval<const key_t&>()))) {
+		bool query_culled(key_t& target_key, queryer_t& queryer, culler_t& culler) {
 			for (iris_tree_t* p = this; p != nullptr; p = (right_skew ? p->right_node : p->left_node)) {
 				if (!culler(target_key))
 					break;

@@ -517,10 +517,10 @@ namespace iris {
 		// Route the free-entity list's storage through `allocator` (e.g. a
 		// snapshot region): the list's node blocks AND its bookkeeping then
 		// live where the allocator points, so a rollback restores both.
-		explicit iris_entity_allocator_t(const allocator_t<entity_t>& allocator) noexcept(noexcept(iris_queue_quick_list_t<entity_t, allocator_t>(std::declval<const typename iris_queue_quick_list_t<entity_t, allocator_t>::node_allocator_t&>())))
+		explicit iris_entity_allocator_t(const allocator_t<entity_t>& allocator)
 			: free_entities(allocator) {}
 
-		entity_t allocate() noexcept(noexcept(std::declval<iris_entity_allocator_t>().free_entities.pop())) {
+		entity_t allocate() noexcept {
 			auto guard = write_fence();
 			if (!free_entities.empty()) {
 				entity_t entity = free_entities.top();
@@ -532,12 +532,12 @@ namespace iris {
 			}
 		}
 
-		void free(entity_t entity) noexcept(noexcept(std::declval<iris_entity_allocator_t>().free_entities.push(entity_t()))) {
+		void free(entity_t entity) {
 			auto guard = write_fence();
 			free_entities.push(entity);
 		}
 
-		void reset() noexcept(noexcept(std::declval<iris_entity_allocator_t>().free_entities.reset(0))) {
+		void reset() noexcept {
 			auto guard = write_fence();
 
 			free_entities.reset(0);
