@@ -637,11 +637,76 @@ int main(void) {
 		IRIS_ASSERT(threw);
 		IRIS_ASSERT(rollback_sys.size() == 1);
 		IRIS_ASSERT(!rollback_sys.valid(2));
+		IRIS_ASSERT(rollback_sys.get<batch_comp_t>(1).id == 10);
 		IRIS_ASSERT(rollback_sys.component<batch_comp_t>().size() == 1);
 		IRIS_ASSERT(rollback_sys.component<throwing_comp_t>().size() == 1);
+		IRIS_ASSERT(rollback_sys.component<batch_comp_t>().begin_index() == rollback_sys.component<entity_t>().begin_index());
+		IRIS_ASSERT(rollback_sys.component<batch_comp_t>().end_index() == rollback_sys.component<entity_t>().end_index());
 		rollback_sys.insert(2, batch_comp_t{ 21 }, throwing_comp_t(false));
 		IRIS_ASSERT(rollback_sys.size() == 2);
 		IRIS_ASSERT(rollback_sys.valid(2));
+		IRIS_ASSERT(rollback_sys.get<batch_comp_t>(1).id == 10);
+		IRIS_ASSERT(rollback_sys.get<batch_comp_t>(2).id == 21);
+
+		// Also verify rollback across a chunk boundary (forces chain_node + pop_back unlink)
+		constexpr size_t per_chunk = iris_queue_quick_list_t<batch_comp_t, iris_default_block_allocator_t>::element_count;
+		for (size_t i = 3; i <= per_chunk; i++) {
+			rollback_sys.insert(static_cast<entity_t>(i), batch_comp_t{ static_cast<int>(i * 10) }, throwing_comp_t(false));
+		}
+		bool threw_boundary = false;
+		try {
+			rollback_sys.insert(static_cast<entity_t>(per_chunk + 1), batch_comp_t{ 9999 }, throwing_comp_t(true));
+		} catch (const std::runtime_error&) {
+			threw_boundary = true;
+		}
+		IRIS_ASSERT(threw_boundary);
+		IRIS_ASSERT(rollback_sys.size() == per_chunk);
+		IRIS_ASSERT(!rollback_sys.valid(static_cast<entity_t>(per_chunk + 1)));
+		IRIS_ASSERT(rollback_sys.get<batch_comp_t>(1).id == 10);
+		IRIS_ASSERT(rollback_sys.get<batch_comp_t>(static_cast<entity_t>(per_chunk)).id == static_cast<int>(per_chunk * 10));
+		rollback_sys.insert(static_cast<entity_t>(per_chunk + 1), batch_comp_t{ 7777 }, throwing_comp_t(false));
+		IRIS_ASSERT(rollback_sys.get<batch_comp_t>(static_cast<entity_t>(per_chunk + 1)).id == 7777);
+	}
+
+	// Regression: iris_queue_list_t / iris_queue_quick_list_t reset(reserved) + iterator + locate_node + double reset
+	{
+		using small_ql_t = iris_queue_quick_list_t<int, iris_default_block_allocator_t>;
+		small_ql_t ql;
+		constexpr size_t cap = small_ql_t::element_count;
+		for (size_t i = 0; i < cap + 5; i++) {
+			ql.push(static_cast<int>(i + 1));
+		}
+		// Keep 2 nodes reserved
+		ql.reset(2 * cap);
+		// Second consecutive reset(reserved) must not double-remove reserved node
+		ql.reset(2 * cap);
+		ql.push(101);
+		ql.push(102);
+
+		// Iterator must stop cleanly at end() and NOT step into the empty reserved node
+		std::vector<int> walked;
+		for (auto it = ql.begin(); it != ql.end(); ++it) {
+			walked.push_back(*it);
+		}
+		IRIS_ASSERT(walked.size() == 2 && walked[0] == 101 && walked[1] == 102);
+		IRIS_ASSERT(ql.begin() + 2 == ql.end());
+		IRIS_ASSERT(ql.get(0) == 101 && ql.get(1) == 102);
+
+		// Pop + push past first window so node0's end_index exceeds reserved node1's stale counter,
+		// then verify locate_node() still finds every live index and chain_node() re-activates node1 cleanly.
+		ql.pop();
+		for (size_t i = 0; i < cap + 3; i++) {
+			ql.push(static_cast<int>(200 + i));
+		}
+		size_t bidx = ql.begin_index();
+		IRIS_ASSERT(ql.get(bidx) == 102);
+		for (size_t i = 0; i < cap + 3; i++) {
+			IRIS_ASSERT(ql.get(bidx + 1 + i) == static_cast<int>(200 + i));
+		}
+
+		// Final reset(0) frees all reserved nodes cleanly
+		ql.reset(0);
+		IRIS_ASSERT(ql.empty());
 	}
 	return 0;
 }

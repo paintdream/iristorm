@@ -197,7 +197,7 @@ namespace iris {
 				~rollback_guard_t() noexcept {
 					if (!committed) {
 						if (pushed_entity) {
-							self.entities.pop();
+							self.entities.pop_back();
 						}
 						self.rollback_pushed_components<0>(pushed_count);
 					}
@@ -462,7 +462,7 @@ namespace iris {
 		template <size_t idx>
 		typename std::enable_if<idx < sizeof...(components_t)>::type rollback_pushed_components(size_t pushed_count) noexcept {
 			if (idx < pushed_count) {
-				std::get<idx>(components).pop();
+				std::get<idx>(components).pop_back();
 				rollback_pushed_components<idx + 1>(pushed_count);
 			}
 		}

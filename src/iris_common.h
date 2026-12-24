@@ -1840,6 +1840,16 @@ namespace iris {
 			pop_count.store_release(step_counter(r, 1));
 		}
 
+		// Non-concurrent rollback helper (caller must hold exclusive access, e.g. write_fence).
+		// Destroys the most recently pushed back element instead of the FIFO front.
+		void pop_back() noexcept {
+			auto guard = in_fence();
+			IRIS_ASSERT(!empty());
+			const size_t w = step_counter(push_count.load_relaxed(), -1);
+			reinterpret_cast<element_t*>(&ring_buffer[w % element_count])->~element_t();
+			push_count.store_release(w);
+		}
+
 		size_t pop(size_t n) noexcept {
 			auto guard = out_fence();
 
@@ -2380,6 +2390,7 @@ namespace iris {
 				existing->reset(begin);
 				iterator_counter = node_t::step_counter(begin, element_count);
 				push_head.store_release(existing);
+				invoke_node_insert<listener_t>(existing);
 				return existing;
 			}
 
@@ -2449,7 +2460,7 @@ namespace iris {
 						return from; // copied all elements
 					}
 
-					offset += (from - org);
+					offset = node_t::step_counter(offset, from - org);
 				}
 
 				if (p == tail) break;
@@ -2471,7 +2482,7 @@ namespace iris {
 						return from; // copied all elements
 					}
 
-					offset += (from - org);
+					offset = node_t::step_counter(offset, from - org);
 				}
 
 				if (p == tail) break;
@@ -2698,6 +2709,8 @@ namespace iris {
 			auto out_guard = out_fence();
 
 			node_t* p = pop_head.load_relaxed();
+			node_t* old_tail = push_head.load_relaxed();
+			bool was_active = (p != old_tail);
 			push_head.store_relaxed(p);
 			p->reset(0); // always reserved
 			iterator_counter = element_count;
@@ -2706,6 +2719,12 @@ namespace iris {
 			p = p->next.load_relaxed();
 
 			while (p != nullptr && iterator_counter < reserved) {
+				if (was_active) {
+					invoke_node_remove<listener_t>(p);
+					if (p == old_tail) {
+						was_active = false;
+					}
+				}
 				p->reset(iterator_counter);
 				iterator_counter = node_t::step_counter(iterator_counter, element_count);
 				q = p;
@@ -2716,7 +2735,12 @@ namespace iris {
 				node_t* t = p;
 				p = p->next.load_relaxed();
 
-				invoke_node_remove<listener_t>(t);
+				if (was_active) {
+					invoke_node_remove<listener_t>(t);
+					if (t == old_tail) {
+						was_active = false;
+					}
+				}
 				t->~node_t();
 				node_allocator_t::deallocate(t, 1);
 			}
@@ -2781,11 +2805,11 @@ namespace iris {
 				node_t* n = current_node;
 				size_t sub = it;
 				while (true) {
+					node_t* t = n->next.load_acquire();
 					ptrdiff_t c = node_t::diff_counter(n->end_index(), sub);
 					if (count >= c) {
 						count -= c;
-						node_t* t = n->next.load_acquire();
-						if (t == nullptr) {
+						if (t == nullptr || t->empty()) {
 							return iterator(n, n->end_index());
 						}
 
@@ -2803,8 +2827,9 @@ namespace iris {
 				ptrdiff_t count = 0;
 
 				while (t != current_node) {
+					node_t* next = t->next.load_acquire();
 					count += node_t::diff_counter(t->end_index(), sub);
-					t = t->next.load_acquire();
+					t = next;
 					sub = t->begin_index();
 				}
 
@@ -2832,7 +2857,11 @@ namespace iris {
 				it = node_t::step_counter(it, 1);
 				if (it == current_node->end_index()) {
 					node_t* n = current_node->next.load_acquire();
-					if (n == nullptr) {
+					// Re-check end_index() after acquire-loading next to prevent TOCTOU
+					// when producer pushes more items into current_node and chains next
+					// between the initial end_index() check and next.load_acquire();
+					// also never advance into an empty reserved tail node from reset(reserved).
+					if (n == nullptr || it != current_node->end_index() || n->empty()) {
 						return false;
 					}
 
@@ -2884,11 +2913,11 @@ namespace iris {
 				const node_t* n = current_node;
 				size_t sub = it;
 				while (true) {
+					const node_t* t = n->next.load_acquire();
 					ptrdiff_t c = node_t::diff_counter(n->end_index(), sub);
 					if (count >= c) {
 						count -= c;
-						const node_t* t = n->next.load_acquire();
-						if (t == nullptr) {
+						if (t == nullptr || t->empty()) {
 							return const_iterator(n, n->end_index());
 						}
 
@@ -2906,8 +2935,9 @@ namespace iris {
 				ptrdiff_t count = 0;
 
 				while (t != current_node) {
+					const node_t* next = t->next.load_acquire();
 					count += node_t::diff_counter(t->end_index(), sub);
-					t = t->next.load_acquire();
+					t = next;
 					sub = t->begin_index();
 				}
 
@@ -2935,7 +2965,7 @@ namespace iris {
 				it = node_t::step_counter(it, 1);
 				if (it == current_node->end_index()) {
 					const node_t* n = current_node->next.load_acquire();
-					if (n == nullptr) {
+					if (n == nullptr || it != current_node->end_index() || n->empty()) {
 						return false;
 					}
 
@@ -3085,6 +3115,23 @@ namespace iris {
 		element_t& get(size_t index) noexcept {
 			auto guard = base_t::out_fence();
 			return locate_node(index)->get(index);
+		}
+
+		void pop_back() noexcept {
+			auto guard = base_t::in_fence();
+			node_t* head = base_t::push_head.load_relaxed();
+			IRIS_ASSERT(!head->empty());
+			head->pop_back();
+			if (head->empty() && head != base_t::pop_head.load_relaxed()) {
+				IRIS_ASSERT(nodes.size() >= 2 && nodes.back() == head);
+				node_t* prev = nodes[nodes.size() - 2];
+				node_t* tail_reserved = head->next.load_relaxed();
+				node_remove(head);
+				base_t::push_head.store_relaxed(prev);
+				prev->next.store_relaxed(tail_reserved);
+				head->~node_t();
+				node_allocator_t::deallocate(head, 1);
+			}
 		}
 
 		void node_insert(node_t* node) {

@@ -22,6 +22,7 @@ extern void __VERIFIER_free(void* ptr) noexcept;
 }
 
 #define GENMC_ASSERT(e) ((void)((e) ? ((void)0) : __VERIFIER_assert_fail(#e, __FILE__, __LINE__)))
+#define IRIS_ASSERT(e) GENMC_ASSERT(e)
 
 // Keep iris_common.h / iris_dispatcher.h lean for GenMC (no atomic_wait / debug fences).
 #define IRIS_NO_ATOMIC_WAIT 1

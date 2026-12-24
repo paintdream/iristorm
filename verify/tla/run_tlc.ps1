@@ -23,14 +23,13 @@ function Invoke-TlcConfig([string]$cfgPath, [string]$specOverride) {
     $cfgName = [System.IO.Path]::GetFileNameWithoutExtension($cfgPath)
     $specPath = $specOverride
     if ([string]::IsNullOrWhiteSpace($specPath)) {
-        if ($cfgName -like "iris_warp_2warp*") {
+        $exactSpec = Join-Path $scriptDir ($cfgName + ".tla")
+        if (Test-Path $exactSpec) {
+            $specPath = $exactSpec
+        } elseif ($cfgName -like "iris_warp_2warp*") {
             $specPath = Join-Path $scriptDir "iris_warp_2warp.tla"
         } elseif ($cfgName -like "iris_worker_wake*") {
             $specPath = Join-Path $scriptDir "iris_worker_wake.tla"
-        } elseif ($cfgName -like "iris_lua_object*") {
-            $specPath = Join-Path $scriptDir "iris_lua_object.tla"
-        } elseif ($cfgName -like "iris_lua_coro*") {
-            $specPath = Join-Path $scriptDir "iris_lua_coro.tla"
         } else {
             $specPath = Join-Path $scriptDir "iris_warp.tla"
         }

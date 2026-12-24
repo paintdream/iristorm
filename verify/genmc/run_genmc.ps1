@@ -26,12 +26,17 @@ $tests = if (-not [string]::IsNullOrWhiteSpace($Test)) {
 
 foreach ($t in $tests) {
     $name = $t.BaseName
+    $extraFlags = ""
+    $flagLine = Select-String -Path $t.FullName -Pattern "^\s*//\s*GENMC_FLAGS:\s*(.+)$" | Select-Object -First 1
+    if ($flagLine) {
+        $extraFlags = $flagLine.Matches[0].Groups[1].Value.Trim()
+    }
     Write-Host "=== Running GenMC (--$Model): $name ==="
     $cmd = "set -e; " +
            "clang++ -std=c++17 -O0 -Xclang -disable-O0-optnone -fno-exceptions -fno-use-cxa-atexit -emit-llvm -S -I$wslSrc -I$wslDir $wslDir/$($t.Name) -o /tmp/${name}_raw.ll; " +
            "opt-19 -S -inline-threshold=10000 -passes='cgscc(inline),function(lower-constant-intrinsics,sroa,sccp,simplifycfg,dce)' /tmp/${name}_raw.ll -o /tmp/${name}_opt.ll; " +
            "python3 $wslDir/lower_mem_intrinsics.py /tmp/${name}_opt.ll /tmp/${name}.ll; " +
-           "genmc --$Model --disable-estimation /tmp/${name}.ll"
+           "genmc --$Model --disable-estimation $extraFlags /tmp/${name}.ll"
     wsl -d $Distro -- bash -c $cmd
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
