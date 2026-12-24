@@ -1370,7 +1370,7 @@ namespace iris {
 		}
 
 		// make an object view with an exiting object
-		template <typename type_t, typename meta_t, typename... args_t>
+		template <typename type_t, typename meta_t>
 		type_t* native_push_object_view(meta_t&& meta, type_t* object) {
 			lua_State* L = state;
 			if constexpr (std::is_base_of_v<ref_t, meta_t>) {
@@ -1398,7 +1398,7 @@ namespace iris {
 			return object;
 		}
 
-		template <typename type_t, typename meta_t, typename... args_t>
+		template <typename type_t, typename meta_t>
 		refptr_t<type_t> make_object_view(meta_t&& meta, type_t* object) {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
 			IRIS_ASSERT(object != nullptr);
@@ -1648,8 +1648,8 @@ namespace iris {
 		// set 'current' lua table, binding a member container as an in-place proxy view:
 		// lua reads/writes go to the container embedded in the owner, no read-modify-write.
 		// const members get a read-only proxy, proxy methods are metatable-only
-		template <auto ptr, typename type_t = void, typename key_t, typename... envs_t>
-		reflection_t set_current_proxy(key_t&& key, envs_t&&... envs) {
+		template <auto ptr, typename type_t = void, typename key_t>
+		reflection_t set_current_proxy(key_t&& key) {
 			static_assert(std::is_member_object_pointer_v<decltype(ptr)>, "set_current_proxy only accepts member object pointers.");
 
 			auto guard = write_fence();
@@ -1691,8 +1691,8 @@ namespace iris {
 
 		// set 'current' lua table, binding a computed property to custom getter/setter
 		// functions: lua reads a.x -> getter(object), writes a.x = v -> setter(object, v)
-		template <auto getter, auto setter = nullptr, typename type_t = void, typename key_t, typename... envs_t>
-		reflection_t set_current_prop(key_t&& key, envs_t&&... envs) {
+		template <auto getter, auto setter = nullptr, typename type_t = void, typename key_t>
+		reflection_t set_current_prop(key_t&& key) {
 			static_assert(std::is_member_function_pointer_v<decltype(getter)> || (std::is_pointer_v<decltype(getter)> && std::is_function_v<std::remove_pointer_t<decltype(getter)>>), "A property getter must be a member or free function pointer.");
 
 			auto guard = write_fence();
@@ -1837,11 +1837,11 @@ namespace iris {
 			if constexpr (std::is_convertible_v<function_t, int (*)(lua_State*)> || std::is_convertible_v<function_t, int (*)(lua_State*) noexcept>) {
 				return ptr(L);
 			} else if constexpr (std::is_member_function_pointer_v<function_t>) {
-				return forward_method<function_t>(L, std::forward<function_t>(ptr));
+				return forward_method(L, std::forward<function_t>(ptr));
 			} else if constexpr (std::is_pointer_v<function_t> && std::is_function_v<std::remove_pointer_t<function_t>>) {
-				return forward_function<function_t>(L, std::forward<function_t>(ptr));
+				return forward_function(L, std::forward<function_t>(ptr));
 			} else {
-				return forward_functor<function_t>(L, std::forward<function_t>(ptr), &function_t::operator ());
+				return forward_functor(L, std::forward<function_t>(ptr), &function_t::operator ());
 			}
 		}
 
@@ -2720,31 +2720,31 @@ namespace iris {
 		template <auto ptr, typename subtype_t>
 		static void check_matched_class_type(lua_State* L) {
 			if constexpr (std::is_member_function_pointer_v<decltype(ptr)> || std::is_member_object_pointer_v<decltype(ptr)>) {
-				check_matched_member_class_type<ptr, subtype_t>(L, ptr);
+				check_matched_member_class_type<subtype_t>(L, ptr);
 			}
 		}
 
-		template <auto property, typename subtype_t, typename return_t, typename type_t>
+		template <typename subtype_t, typename return_t, typename type_t>
 		static void check_matched_member_class_type(lua_State* L, return_t type_t::*) {
 			check_matched_class_type_internal(L, reinterpret_cast<void*>(get_hash<std::conditional_t<std::is_void_v<subtype_t>, type_t, subtype_t>>()));
 		}
 
-		template <auto method, typename subtype_t, typename return_t, typename type_t, typename... args_t>
+		template <typename subtype_t, typename return_t, typename type_t, typename... args_t>
 		static void check_matched_member_class_type(lua_State* L, return_t(type_t::*)(args_t...)) {
 			check_matched_class_type_internal(L, reinterpret_cast<void*>(get_hash<std::conditional_t<std::is_void_v<subtype_t>, type_t, subtype_t>>()));
 		}
 
-		template <auto method, typename subtype_t, typename return_t, typename type_t, typename... args_t>
+		template <typename subtype_t, typename return_t, typename type_t, typename... args_t>
 		static void check_matched_member_class_type(lua_State* L, return_t(type_t::*)(args_t...) noexcept) {
 			check_matched_class_type_internal(L, reinterpret_cast<void*>(get_hash<std::conditional_t<std::is_void_v<subtype_t>, type_t, subtype_t>>()));
 		}
 
-		template <auto method, typename subtype_t, typename return_t, typename type_t, typename... args_t>
+		template <typename subtype_t, typename return_t, typename type_t, typename... args_t>
 		static void check_matched_member_class_type(lua_State* L, return_t(type_t::*)(args_t...) const) {
 			check_matched_class_type_internal(L, reinterpret_cast<void*>(get_hash<std::conditional_t<std::is_void_v<subtype_t>, type_t, subtype_t>>()));
 		}
 
-		template <auto method, typename subtype_t, typename return_t, typename type_t, typename... args_t>
+		template <typename subtype_t, typename return_t, typename type_t, typename... args_t>
 		static void check_matched_member_class_type(lua_State* L, return_t(type_t::*)(args_t...) const noexcept) {
 			check_matched_class_type_internal(L, reinterpret_cast<void*>(get_hash<std::conditional_t<std::is_void_v<subtype_t>, type_t, subtype_t>>()));
 		}
@@ -2881,24 +2881,24 @@ namespace iris {
 		}
 
 		// four specs for [const][noexcept] method definition
-		template <typename function_t, typename return_t, typename type_t, typename... args_t>
+		template <typename return_t, typename type_t, typename... args_t>
 		static int forward_method(lua_State* L, return_t(type_t::*method)(args_t...)) {
-			return forward_method_internal<function_t, return_t, type_t, args_t...>(L, method);
+			return forward_method_internal<decltype(method), return_t, type_t, args_t...>(L, method);
 		}
 
-		template <typename function_t, typename return_t, typename type_t, typename... args_t>
+		template <typename return_t, typename type_t, typename... args_t>
 		static int forward_method(lua_State* L, return_t(type_t::*method)(args_t...) const) {
-			return forward_method_internal<function_t, return_t, type_t, args_t...>(L, method);
+			return forward_method_internal<decltype(method), return_t, type_t, args_t...>(L, method);
 		}
 
-		template <typename function_t, typename return_t, typename type_t, typename... args_t>
+		template <typename return_t, typename type_t, typename... args_t>
 		static int forward_method(lua_State* L, return_t(type_t::*method)(args_t...) noexcept) {
-			return forward_method_internal<function_t, return_t, type_t, args_t...>(L, method);
+			return forward_method_internal<decltype(method), return_t, type_t, args_t...>(L, method);
 		}
 
-		template <typename function_t, typename return_t, typename type_t, typename... args_t>
+		template <typename return_t, typename type_t, typename... args_t>
 		static int forward_method(lua_State* L, return_t(type_t::*method)(args_t...) const noexcept) {
-			return forward_method_internal<function_t, return_t, type_t, args_t...>(L, method);
+			return forward_method_internal<decltype(method), return_t, type_t, args_t...>(L, method);
 		}
 
 		template <typename function_t, typename return_t, typename type_t, typename... args_t>
@@ -2918,14 +2918,14 @@ namespace iris {
 			}
 		}
 
-		template <typename function_t, typename return_t, typename... args_t>
+		template <typename return_t, typename... args_t>
 		static int forward_function(lua_State* L, return_t (*function)(args_t...)) {
-			return forward_function_internal<function_t, return_t, args_t...>(L, function);
+			return forward_function_internal<decltype(function), return_t, args_t...>(L, function);
 		}
 
-		template <typename function_t, typename return_t, typename... args_t>
+		template <typename return_t, typename... args_t>
 		static int forward_function(lua_State* L, return_t (*function)(args_t...) noexcept) {
-			return forward_function_internal<function_t, return_t, args_t...>(L, function);
+			return forward_function_internal<decltype(function), return_t, args_t...>(L, function);
 		}
 
 		template <typename function_t, typename return_t, typename... args_t>
