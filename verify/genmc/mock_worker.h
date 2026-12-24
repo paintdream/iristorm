@@ -49,24 +49,22 @@ struct mock_worker_t {
 	struct task_base_t {
 		task_base_t* next = nullptr;
 		void (*invoker)(task_base_t*) = nullptr;
-	};
-
-	template <typename F>
-	struct task_impl_t : task_base_t {
-		F fn;
-		explicit task_impl_t(F&& f) noexcept : fn(std::move(f)) {
-			this->next = nullptr;
-			this->invoker = [](task_base_t* base) {
-				auto* self = static_cast<task_impl_t*>(base);
-				F local = std::move(self->fn);
-				self->~task_impl_t();
-				__VERIFIER_free(self);
-				local();
-			};
-		}
+		void* fn_ptr = nullptr;
 	};
 
 	using normal_task_t = task_base_t;
+
+	template <typename T>
+	struct general_allocator_t {
+		T* allocate(size_t n) noexcept {
+			void* mem = __VERIFIER_malloc(sizeof(T) * n);
+			GENMC_ASSERT(mem != nullptr);
+			return static_cast<T*>(mem);
+		}
+		void deallocate(T* p, size_t /*n*/) noexcept {
+			__VERIFIER_free(p);
+		}
+	};
 
 	mock_worker_t() noexcept : enq_pos(0) {
 		for (size_t i = 0; i < max_queue; ++i) {
@@ -85,9 +83,21 @@ struct mock_worker_t {
 	template <typename callable_t>
 	task_base_t* new_task(callable_t&& func) noexcept {
 		using decayed_t = typename std::decay<callable_t>::type;
-		void* mem = __VERIFIER_malloc(sizeof(task_impl_t<decayed_t>));
-		GENMC_ASSERT(mem != nullptr);
-		return new (mem) task_impl_t<decayed_t>(decayed_t(std::forward<callable_t>(func)));
+		void* base_mem = __VERIFIER_malloc(sizeof(task_base_t));
+		void* fn_mem = __VERIFIER_malloc(sizeof(decayed_t));
+		GENMC_ASSERT(base_mem != nullptr && fn_mem != nullptr);
+		auto* fn = new (fn_mem) decayed_t(std::forward<callable_t>(func));
+		auto* base = new (base_mem) task_base_t();
+		base->next = nullptr;
+		base->fn_ptr = fn;
+		base->invoker = [](task_base_t* self) {
+			auto* f = static_cast<decayed_t*>(self->fn_ptr);
+			(*f)();
+			f->~decayed_t();
+			__VERIFIER_free(f);
+			__VERIFIER_free(self);
+		};
+		return base;
 	}
 
 	void execute_task(task_base_t* p) {
@@ -105,18 +115,27 @@ struct mock_worker_t {
 		queue_task(new_task(std::forward<callable_t>(func)), priority);
 	}
 
-	// Claim and execute at most one queued task without spin loops.
-	bool poll_one() {
+	// Claim at most one queued task without executing it.
+	task_base_t* pop_task() noexcept {
 		size_t limit = enq_pos.load(std::memory_order_acquire);
 		GENMC_ASSERT(limit <= max_queue);
 		for (size_t i = 0; i < limit; ++i) {
 			task_base_t* p = queue_slots[i].load(std::memory_order_acquire);
 			if (p != nullptr) {
 				if (queue_slots[i].compare_exchange_strong(p, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-					execute_task(p);
-					return true;
+					return p;
 				}
 			}
+		}
+		return nullptr;
+	}
+
+	// Claim and execute at most one queued task without spin loops.
+	bool poll_one() {
+		task_base_t* p = pop_task();
+		if (p != nullptr) {
+			execute_task(p);
+			return true;
 		}
 		return false;
 	}

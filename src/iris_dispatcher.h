@@ -1667,12 +1667,13 @@ namespace iris {
 			timed_waiting_guard_t guard(this);
 #if IRIS_ATOMIC_WAIT
 			// Snapshot wake_epoch AFTER registering timed_waiters (seq_cst), then
-			// re-poll once: any task queued before the re-poll is consumed immediately;
-			// any task queued after observes timed_waiters != 0 and bumps wake_epoch + notifies.
+			// fence(seq_cst) before re-polling: in C++11/RC11, poll_one() -> has_task()
+			// loads enqueue_pos/overflow_head with acquire (not seq_cst), so a seq_cst
+			// fence is required on the consumer side to complete the Dekker pair with
+			// wakeup_one_with_priority().
 			size_t epoch = wake_epoch.load(std::memory_order_seq_cst);
-#else
-			std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
+			std::atomic_thread_fence(std::memory_order_seq_cst);
 			if (poll_one(priority)) {
 				return true;
 			}

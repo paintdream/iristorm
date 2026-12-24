@@ -9,8 +9,8 @@ Header-only C++ async framework (M:N warp scheduler, C++20 coroutines, Lua 5.5 b
   `static` sub-functions dispatched from an aggregating `main` (see `iris_dispatcher_demo.cpp`),
   rather than adding a new file/target per case.
 - `tutorial/` — tutorial projects.
-- `verify/tla/` — TLA+ formal specification and TLC configs for `iris_warp_t`.
-- `verify/genmc/` — GenMC C++11/ARMv8 weak-memory harnesses for `iris_warp_t` (run via `Debian-WSL1`).
+- `verify/tla/` — TLA+ formal specifications and TLC configs for `iris_warp_t` and `iris_async_worker_t` wakeup/sleep protocol.
+- `verify/genmc/` — GenMC C++11 (RC11) / ARMv8 weak-memory harnesses for `iris_warp_t`, `iris_dispatcher_t`, `iris_async_worker_t`, and `iris_coroutine.h` (run via `Debian-WSL1`).
 
 ## Rules
 
@@ -20,7 +20,7 @@ Header-only C++ async framework (M:N warp scheduler, C++20 coroutines, Lua 5.5 b
 4. Unless necessary, do not add global variables or rely on global initialization/termination logic; the program must always exit cleanly from its entry point without memory or resource leaks.
 5. Lua binding: coroutine methods must switch back to the original warp before finishing; failures are returned as `result_error_t`, never `lua.syserror`; `ref_t` must be deref'ed before destruction. Registered (`lua_registar`) type args: by value and `T&&` both move-construct (take the object, require move-constructible, leave the Lua object moved-from), `T&`/`const T&` are plain references (no copy/move).
 6. C++ -> Lua calls must not yield across the call boundary; do not expose `callk`/`pcallk` wrappers (even native ones), since only internal `yieldk` has a closed lifecycle owned by the C++ async operation: coroutine pinning, resumption and reference release.
-7. Formal verification sync: whenever modifying `iris_warp_t` state transitions, scheduling, memory orderings, `suspend`/`resume`, `yield`, `flush`, `poll`, or parallel task handling in `src/iris_dispatcher.h`, keep `verify/tla/iris_warp.tla` (and `verify/tla/iris_warp_2warp.tla` for stacking/multi-poll changes) in sync and run `verify/tla/run_tlc.ps1 -All` plus `verify/genmc/run_genmc.ps1 -Model rc11` (and `-Model arm8` for memory-order changes) with zero errors before finishing.
+7. Formal verification sync: whenever modifying concurrency protocols, state transitions, scheduling, or memory orderings in `src/iris_dispatcher.h` (`iris_warp_t`, `iris_dispatcher_t`, `iris_async_worker_t`) or `src/iris_coroutine.h`, keep the corresponding `verify/tla/*.tla` (`iris_warp.tla`, `iris_warp_2warp.tla`, `iris_worker_wake.tla`) and `verify/genmc/test_*.cpp` harnesses in sync and run `verify/tla/run_tlc.ps1 -All` plus `verify/genmc/run_genmc.ps1 -Model rc11` (and `-Model arm8` for memory-order changes) with zero errors before finishing.
 
 ## Async pattern choice (best practice, not enforced)
 
