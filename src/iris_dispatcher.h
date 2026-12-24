@@ -370,7 +370,7 @@ namespace iris {
 				executing_depth = 0;
 				thread_warp.store(nullptr, std::memory_order_seq_cst);
 
-				if (queueing.exchange(queue_state_t::idle, std::memory_order_seq_cst) == queue_state_t::pending) {
+				if (queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
 					flush();
 				}
 
@@ -615,7 +615,7 @@ namespace iris {
 					IRIS_ASSERT(warp.executing_depth != 0);
 					--warp.executing_depth;
 					if (armed && !warp.storage.empty()) {
-						warp.queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
+						warp.queueing.store(queue_state_t::pending, std::memory_order_release);
 					}
 				}
 			}
@@ -636,7 +636,7 @@ namespace iris {
 					warp.flush();
 				} else if (!preempt_guard.is_preempted() && warp.executing_depth == 0) {
 					queue_state_t expected = queue_state_t::executing;
-					warp.queueing.compare_exchange_strong(expected, queue_state_t::idle, std::memory_order_seq_cst, std::memory_order_relaxed);
+					warp.queueing.compare_exchange_strong(expected, queue_state_t::idle, std::memory_order_acq_rel, std::memory_order_relaxed);
 				}
 			}
 
@@ -673,7 +673,7 @@ namespace iris {
 				} else if (warp.executing_depth == 0) {
 					// entered while already current (e.g. a warp held by a long-lived
 					// preempt_guard_t): release 'executing' so subsequent pushes flush.
-					if (warp.queueing.exchange(queue_state_t::idle, std::memory_order_seq_cst) == queue_state_t::pending) {
+					if (warp.queueing.exchange(queue_state_t::idle, std::memory_order_acq_rel) == queue_state_t::pending) {
 						warp.flush();
 					}
 				}
@@ -865,7 +865,7 @@ namespace iris {
 						// as pending -- otherwise a concurrent final resume() can
 						// miss the pending state and neither side re-flushes
 						// (lost wakeup, the remaining tasks would starve forever).
-						queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
+						queueing.store(queue_state_t::pending, std::memory_order_release);
 						exception_guard.armed = false;
 						return;
 					}
@@ -927,7 +927,7 @@ namespace iris {
 							// as pending -- otherwise a concurrent final resume() can
 							// miss the pending state and neither side re-flushes
 							// (lost wakeup, the remaining tasks would starve forever).
-							queueing.store(queue_state_t::pending, std::memory_order_seq_cst);
+							queueing.store(queue_state_t::pending, std::memory_order_release);
 							exception_guard.armed = false;
 							return;
 						}
@@ -1002,7 +1002,7 @@ namespace iris {
 			// if current state is executing, the executing routine will reinvoke flush() if it detected pending state while exiting
 			// so we just need to queue a flush routine as soon as current state is idle
 			std::atomic_thread_fence(std::memory_order_seq_cst);
-			if (queueing.load(std::memory_order_acquire) != queue_state_t::pending) {
+			if (queueing.load(std::memory_order_relaxed) != queue_state_t::pending) {
 				if (queueing.exchange(queue_state_t::pending, std::memory_order_seq_cst) == queue_state_t::idle) {
 					invoke_flush_warp<iris_warp_t>();
 					async_worker.queue(execute_t(*this), priority);
