@@ -942,12 +942,18 @@ namespace iris {
 					lua_pushlightuserdata(L, static_cast<void*>(obj));
 #if LUA_VERSION_NUM <= 502
 					lua_rawget(L, -2);
-					if (lua_type(L, -1) != LUA_TNIL) {
+					bool found = (lua_type(L, -1) != LUA_TNIL);
 #else
-					if (lua_rawget(L, -2) != LUA_TNIL) {
+					bool found = (lua_rawget(L, -2) != LUA_TNIL);
 #endif
-						lua_remove(L, -2);
-						return 1;
+					if (found) {
+						// Verify the cached view has not been manually finalized
+						// (delete_object detaches its metatable).
+						if (lua_getmetatable(L, -1)) {
+							lua_pop(L, 1);
+							lua_remove(L, -2);
+							return 1;
+						}
 					}
 
 					lua_pop(L, 2);
@@ -975,6 +981,21 @@ namespace iris {
 			template <typename subtype_t>
 			static void lua_view_finalize(iris_lua_t lua, int index, subtype_t** p) {
 				type_t* obj = iris_lua_traits_t<type_t>::type::lua_view_extract(lua, index, p);
+				lua_State* L = lua.get_state();
+				int abs_index = lua_absindex(L, index);
+				if (push_shared_local_cache(L)) {
+					lua_pushlightuserdata(L, static_cast<void*>(obj));
+					lua_rawget(L, -2);
+					if (lua_rawequal(L, -1, abs_index)) {
+						lua_pop(L, 1);
+						lua_pushlightuserdata(L, static_cast<void*>(obj));
+						lua_pushnil(L);
+						lua_rawset(L, -3);
+					} else {
+						lua_pop(L, 1);
+					}
+					lua_pop(L, 1);
+				}
 				iris_lua_traits_t<type_t>::type::lua_shared_release(obj);
 			}
 		};
@@ -3550,11 +3571,20 @@ namespace iris {
 		struct coro_token_t {
 			std::shared_ptr<std::atomic<bool>> vm_alive;
 			void* address = nullptr;
+			void* self = nullptr;
+			void (*method_end)(lua_State*, void*) noexcept = nullptr;
 			std::atomic<bool> active{ true };
 			bool in_invoke = true;
 			bool completed_sync = false;
 			bool completed_error = false;
 			bool resumed_by_iris = false;
+
+			void invoke_method_end(lua_State* L) noexcept {
+				if (method_end != nullptr) {
+					auto fn = std::exchange(method_end, nullptr);
+					fn(L, self);
+				}
+			}
 		};
 
 		template <typename function_t, bool use_this, int index, typename coroutine_t, typename tuple_t, typename... args_t>
@@ -3586,17 +3616,19 @@ namespace iris {
 				lua_pushlightuserdata(L, token.get());
 				lua_rawset(L, LUA_REGISTRYINDEX);
 
-				void* self = nullptr;
 				if constexpr (use_this) {
 					using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
 					if constexpr (has_lua_method_end<this_type>::value) {
-						self = get_variable<this_type*, true>(L, 1);
+						token->self = get_variable<this_type*, true>(L, 1);
+						token->method_end = [](lua_State* state, void* obj) noexcept {
+							this_type::lua_method_end(iris_lua_t(state), reinterpret_cast<this_type*>(obj), true);
+						};
 					}
 				}
 
 				int top = lua_gettop(L);
 				if constexpr (!std::is_void_v<return_t>) {
-					coroutine.complete([L, self, token](void* address, return_t&& value) {
+					coroutine.complete([L, token](void* address, return_t&& value) {
 						IRIS_PROFILE_SCOPE(__FUNCTION__);
 						if (token->vm_alive && !token->vm_alive->load(std::memory_order_acquire)) {
 							return;
@@ -3605,16 +3637,11 @@ namespace iris {
 							return;
 						}
 
+						token->invoke_method_end(L);
+
 						if (!token->in_invoke && lua_status(L) != LUA_YIELD) {
 							coroutine_cleanup(L, address, token.get());
 							return;
-						}
-
-						if constexpr (use_this) {
-							using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
-							if constexpr (has_lua_method_end<this_type>::value) {
-								this_type::lua_method_end(iris_lua_t(L), reinterpret_cast<this_type*>(self), true);
-							}
 						}
 
 						lua_checkstack(L, 4);
@@ -3652,7 +3679,7 @@ namespace iris {
 						}
 					}).run();
 				} else {
-					coroutine.complete([L, self, token](void* address) {
+					coroutine.complete([L, token](void* address) {
 						IRIS_PROFILE_SCOPE(__FUNCTION__);
 						if (token->vm_alive && !token->vm_alive->load(std::memory_order_acquire)) {
 							return;
@@ -3661,16 +3688,11 @@ namespace iris {
 							return;
 						}
 
+						token->invoke_method_end(L);
+
 						if (!token->in_invoke && lua_status(L) != LUA_YIELD) {
 							coroutine_cleanup(L, address, token.get());
 							return;
-						}
-
-						if constexpr (use_this) {
-							using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
-							if constexpr (has_lua_method_end<this_type>::value) {
-								this_type::lua_method_end(iris_lua_t(L), reinterpret_cast<this_type*>(self), true);
-							}
 						}
 
 						lua_checkstack(L, 4);
@@ -3761,7 +3783,9 @@ namespace iris {
 
 			if (token == nullptr || !token->resumed_by_iris) {
 				if (token != nullptr) {
-					token->active.store(false, std::memory_order_release);
+					if (token->active.exchange(false, std::memory_order_acq_rel)) {
+						token->invoke_method_end(L);
+					}
 					coroutine_cleanup(L, token->address, token);
 				}
 				return syserror(L, "error.resume", "iris_lua_t::function_coroutine_continuation() -> Cannot manually resume a coroutine awaiting an async C++ operation!\n");

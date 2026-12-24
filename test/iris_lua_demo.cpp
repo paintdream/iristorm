@@ -1871,6 +1871,46 @@ namespace lua_p0_regression_test {
 		}
 	};
 
+#if USE_LUA_COROUTINE && LUA_VERSION_NUM >= 503
+	struct coro_balance_obj_t {
+		static inline std::atomic<int> begin_count = 0;
+		static inline std::atomic<int> end_count = 0;
+		static inline std::atomic<int> finished_count = 0;
+		static inline warp_t* test_lua_warp = nullptr;
+		static inline warp_t* test_bg_warp = nullptr;
+		static inline worker_t* test_worker = nullptr;
+		static inline int expected_finishes = 0;
+
+		static void lua_method_begin(lua_t, coro_balance_obj_t*, bool is_coroutine) {
+			if (is_coroutine) {
+				begin_count.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+
+		static void lua_method_end(lua_t, coro_balance_obj_t*, bool is_coroutine) noexcept {
+			if (is_coroutine) {
+				end_count.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+
+		iris::iris_coroutine_t<int> async_op() noexcept {
+			co_await iris::iris_switch(test_bg_warp);
+			co_await iris::iris_switch(test_lua_warp);
+			if (finished_count.fetch_add(1, std::memory_order_acq_rel) + 1 == expected_finishes) {
+				test_lua_warp->queue_routine([]() {
+					test_worker->terminate();
+				});
+			}
+			co_return 42;
+		}
+
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current_new<&lua_t::place_new_object<coro_balance_obj_t>>("new");
+			lua.set_current<&coro_balance_obj_t::async_op>("async_op");
+		}
+	};
+#endif
+
 	static const char* return_null_cstr() { return nullptr; }
 }
 
@@ -2132,6 +2172,126 @@ assert(#p0_acct.numbers == 3)
 	{
 		auto r = lua.call<void>(lua.load("local a = example_t.new(1); a.coro_get_int('hi')").value());
 		IRIS_ASSERT(!r && r.message.find("not yieldable") != std::string::npos);
+	}
+#endif
+
+	// 10. shared_local_object_t: manual __gc must evict weak cache entry so re-pushing does not return a finalized zombie userdata
+	{
+		gc_shared_local_t::live_count = 0;
+		auto st = lua.make_registry_type<gc_shared_local_t>();
+		lua.set_global("gc_shared_local_t", st);
+		{
+			auto obj = lua_t::shared_ref_t<gc_shared_local_t>::make();
+			lua.set_global("sl_a", obj);
+			auto r1 = lua.call<void>(lua.load(R"lua(
+assert(sl_a.id == 42)
+getmetatable(sl_a).__gc(sl_a)
+assert(getmetatable(sl_a) == nil)
+)lua").value());
+			if (!r1) {
+				fprintf(stderr, "shared_local_object_t manual __gc error: %s\n", r1.message.c_str());
+				IRIS_ASSERT(false);
+			}
+			// Re-pushing while finalized sl_a is still strongly referenced must allocate a fresh live view
+			lua.set_global("sl_b", obj);
+			lua.set_global("sl_c", obj);
+			auto r2 = lua.call<void>(lua.load(R"lua(
+assert(not rawequal(sl_a, sl_b))
+assert(rawequal(sl_b, sl_c))
+assert(getmetatable(sl_b) ~= nil and sl_b.id == 42)
+sl_a = nil
+sl_b = nil
+sl_c = nil
+collectgarbage('collect')
+collectgarbage('collect')
+)lua").value());
+			if (!r2) {
+				fprintf(stderr, "shared_local_object_t re-push after manual __gc error: %s\n", r2.message.c_str());
+				IRIS_ASSERT(false);
+			}
+		}
+		IRIS_ASSERT(gc_shared_local_t::live_count == 0);
+		lua.clear_registry_type<gc_shared_local_t>();
+		lua.deref(std::move(st));
+	}
+
+#if USE_LUA_COROUTINE && LUA_VERSION_NUM >= 503
+	// 11. coro_token_t: lua_method_begin / lua_method_end must stay strictly balanced across
+	//     normal async completion, illegal manual coroutine.resume, and external coroutine.close
+	{
+		coro_balance_obj_t::begin_count.store(0, std::memory_order_relaxed);
+		coro_balance_obj_t::end_count.store(0, std::memory_order_relaxed);
+		coro_balance_obj_t::finished_count.store(0, std::memory_order_relaxed);
+
+		worker_t worker(1);
+		warp_t lua_warp(worker);
+		warp_t bg_warp(worker);
+		coro_balance_obj_t::test_lua_warp = &lua_warp;
+		coro_balance_obj_t::test_bg_warp = &bg_warp;
+		coro_balance_obj_t::test_worker = &worker;
+#if LUA_VERSION_NUM >= 504
+		coro_balance_obj_t::expected_finishes = 3;
+#else
+		coro_balance_obj_t::expected_finishes = 2;
+#endif
+		worker.start();
+		warp_t::preempt_guard_t preempt_guard(lua_warp, 0);
+
+		auto cb_type = lua.make_registry_type<coro_balance_obj_t>();
+		lua.set_global("coro_balance_obj_t", cb_type);
+
+		auto r = lua.call<void>(lua.load(R"lua(
+local obj = coro_balance_obj_t.new()
+coro_balance_result = 0
+
+-- Case A: normal async completion
+local co_ok = coroutine.create(function()
+	coro_balance_result = obj:async_op()
+end)
+assert(coroutine.resume(co_ok))
+
+-- Case B: illegal manual coroutine.resume while suspended in yieldk
+local co_manual = coroutine.create(function()
+	obj:async_op()
+end)
+assert(coroutine.resume(co_manual))
+local ok_m, err_m = coroutine.resume(co_manual)
+assert(not ok_m and tostring(err_m):find("Cannot manually resume", 1, true) ~= nil)
+
+-- Case C (Lua 5.4+): external coroutine.close while suspended in yieldk
+if coroutine.close then
+	local co_closed = coroutine.create(function()
+		obj:async_op()
+	end)
+	assert(coroutine.resume(co_closed))
+	local ok_c = coroutine.close(co_closed)
+	assert(ok_c)
+end
+)lua").value());
+		if (!r) {
+			fprintf(stderr, "coro_token_t balance regression error: %s\n", r.message.c_str());
+			IRIS_ASSERT(false);
+		}
+
+		lua_warp.yield();
+		worker.join();
+		while (warp_t::poll({ std::ref(lua_warp), std::ref(bg_warp) })) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		preempt_guard.cleanup();
+
+		IRIS_ASSERT(lua.get_global<int>("coro_balance_result").value_or(0) == 42);
+		IRIS_ASSERT(coro_balance_obj_t::finished_count.load(std::memory_order_acquire) == coro_balance_obj_t::expected_finishes);
+		IRIS_ASSERT(coro_balance_obj_t::begin_count.load(std::memory_order_acquire) == coro_balance_obj_t::expected_finishes);
+		IRIS_ASSERT(coro_balance_obj_t::end_count.load(std::memory_order_acquire) == coro_balance_obj_t::expected_finishes);
+
+		lua.set_global("coro_balance_result", nullptr);
+		lua.set_global("coro_balance_obj_t", nullptr);
+		lua.clear_registry_type<coro_balance_obj_t>();
+		lua.deref(std::move(cb_type));
+		coro_balance_obj_t::test_lua_warp = nullptr;
+		coro_balance_obj_t::test_bg_warp = nullptr;
+		coro_balance_obj_t::test_worker = nullptr;
 	}
 #endif
 
