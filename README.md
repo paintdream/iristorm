@@ -1,11 +1,15 @@
 # Iristorm
 
+[![CMake](https://github.com/paintdream/iristorm/actions/workflows/cmake.yml/badge.svg)](https://github.com/paintdream/iristorm/actions/workflows/cmake.yml)
+[![Formal Verification](https://github.com/paintdream/iristorm/actions/workflows/formal-verify.yml/badge.svg)](https://github.com/paintdream/iristorm/actions/workflows/formal-verify.yml)
+
 Iristorm is an extensible asynchronous **header-only** framework written in pure modern C++. It provides:
 
 - **M:N Warp-based Task Scheduler** — a flexible task scheduling system inspired by [Boost.Asio](https://www.boost.org/) strands, mapping N logical warps to M worker threads with automatic mutual exclusion.
 - **C++20 Coroutine Integration** — first-class `co_await` support for warp switching, task awaiting, barriers, events, and resource quotas.
 - **Lua Binding System** — a reflection-based C++17 binding layer for exposing C++ types, methods, properties, and coroutines to Lua with minimal boilerplate.
 - **DAG-based Task Dispatcher** — a task graph for dispatching tasks with partial-order dependencies.
+- **Formally Verified Core** — TLA+/TLC state-machine & liveness models (`verify/tla/`) and GenMC C++11 RC11/ARMv8 weak-memory model-checking harnesses (`verify/genmc/`) covering all core headers in CI.
 
 ## Table of Contents
 

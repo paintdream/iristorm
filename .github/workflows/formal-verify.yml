@@ -1,0 +1,110 @@
+name: Formal Verification
+
+on:
+  push:
+    branches: [ "master" ]
+    paths:
+      - "src/**"
+      - "verify/**"
+      - ".github/workflows/formal-verify.yml"
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - "src/**"
+      - "verify/**"
+      - ".github/workflows/formal-verify.yml"
+  schedule:
+    # Weekly full sweep including all ARMv8 weak-memory harnesses
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      arm8_all:
+        description: "Run all GenMC harnesses under --arm8 (slower)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: formal-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tla-tlc:
+    name: TLA+ / TLC (All Specs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/iris-verify
+          key: tla2tools-v1
+
+      - name: Run all TLC model checks
+        run: bash verify/tla/run_tlc.sh --all --workers 4
+
+  genmc:
+    name: GenMC (RC11 & ARMv8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GENMC_VERSION: v0.20.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 19 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 llvm-19 llvm-19-dev cmake ninja-build \
+            libffi-dev zlib1g-dev libzstd-dev libedit-dev libxml2-dev python3
+
+      - name: Cache GenMC binary
+        id: cache-genmc
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/genmc-v0.20.0
+          key: genmc-${{ runner.os }}-${{ env.GENMC_VERSION }}-llvm19
+
+      - name: Build GenMC ${{ env.GENMC_VERSION }} (on cache miss)
+        if: steps.cache-genmc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "${GENMC_VERSION}" https://github.com/MPI-SWS/genmc.git /tmp/genmc-src
+          cmake -G Ninja -S /tmp/genmc-src -B /tmp/genmc-build \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_PREFIX_PATH=/usr/lib/llvm-19/cmake \
+            -DCMAKE_INSTALL_PREFIX="$HOME/.local/genmc-v0.20.0"
+          cmake --build /tmp/genmc-build -j "$(nproc)"
+          cmake --install /tmp/genmc-build
+
+      - name: Run all GenMC RC11 harnesses
+        run: |
+          CLANGXX=clang++-19 OPT=opt-19 GENMC="$HOME/.local/genmc-v0.20.0/bin/genmc" \
+            bash verify/genmc/run_genmc.sh --model rc11
+
+      - name: Run GenMC ARMv8 harnesses
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.arm8_all }}" == "true" ]]; then
+            CLANGXX=clang++-19 OPT=opt-19 GENMC="$HOME/.local/genmc-v0.20.0/bin/genmc" \
+              bash verify/genmc/run_genmc.sh --model arm8
+          else
+            CLANGXX=clang++-19 OPT=opt-19 GENMC="$HOME/.local/genmc-v0.20.0/bin/genmc" \
+              bash verify/genmc/run_genmc.sh --model arm8 \
+                test_warp_flush_dekker.cpp \
+                test_warp_parallel_dekker.cpp \
+                test_worker_wakeup_dekker.cpp \
+                test_coro_awaitable.cpp \
+                test_queue_frame_spsc.cpp \
+                test_lua_shared_object.cpp \
+                test_lua_coro_token.cpp
+          fi
