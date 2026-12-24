@@ -495,7 +495,6 @@ namespace iris {
 							poll_release_guard_t release_guard(warp, preempt_guard);
 							// execute remaining
 							warp.template execute_internal<strand, true>();
-							release_guard.complete();
 							break;
 						}
 					} else {
@@ -626,18 +625,15 @@ namespace iris {
 		};
 
 		struct poll_release_guard_t {
-			poll_release_guard_t(iris_warp_t& w, preempt_guard_t& pg) noexcept : warp(w), preempt_guard(pg), unwound(true) {}
-
-			void complete() noexcept {
-				unwound = false;
-			}
+			poll_release_guard_t(iris_warp_t& w, preempt_guard_t& pg) noexcept : warp(w), preempt_guard(pg) {}
 
 			~poll_release_guard_t() noexcept {
 				if (iris_warp_t::get_current_internal() != &warp) {
 					preempt_guard.cleanup();
-					if (unwound) {
-						warp.flush();
-					}
+					// A task inside poll() yielded this warp (normal return or unwind).
+					// Always re-flush so remaining tasks in executing_head/queueing_head
+					// cannot be stranded if poll() yields/exits before re-acquiring the warp.
+					warp.flush();
 				} else if (!preempt_guard.is_preempted() && warp.executing_depth == 0) {
 					queue_state_t expected = queue_state_t::executing;
 					warp.queueing.compare_exchange_strong(expected, queue_state_t::idle, std::memory_order_seq_cst, std::memory_order_relaxed);
@@ -646,7 +642,6 @@ namespace iris {
 
 			iris_warp_t& warp;
 			preempt_guard_t& preempt_guard;
-			bool unwound;
 		};
 
 		struct execute_cleanup_guard_t {

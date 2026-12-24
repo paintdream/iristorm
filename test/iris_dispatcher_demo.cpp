@@ -1473,6 +1473,54 @@ void review_regressions() {
 			}
 			IRIS_ASSERT(ran == 6);
 			while (w.poll()) {}
+
+			// Case D (TLC counterexample): yield() returning normally inside poll() while another thread
+			// briefly holds thread_warp before poll()'s next iteration must still flush remaining tasks
+			{
+				w.suspend();
+				std::atomic<int> task2_ran(0);
+				std::atomic<bool> task1_yielded(false);
+				std::atomic<bool> blocker_holding(false);
+				std::atomic<bool> release_blocker(false);
+
+				std::thread blocker([&]() {
+					while (!task1_yielded.load(std::memory_order_acquire)) {
+						std::this_thread::yield();
+					}
+					typename warp_t::preempt_guard_t guard(w, ~size_t(0));
+					IRIS_ASSERT(static_cast<bool>(guard));
+					blocker_holding.store(true, std::memory_order_release);
+					while (!release_blocker.load(std::memory_order_acquire)) {
+						std::this_thread::yield();
+					}
+				});
+
+				w.queue_routine_post([&]() {
+					ran++;
+					w.yield();
+					task1_yielded.store(true, std::memory_order_release);
+					while (!blocker_holding.load(std::memory_order_acquire)) {
+						std::this_thread::yield();
+					}
+				});
+				w.queue_routine_post([&]() {
+					ran++;
+					task2_ran.fetch_add(1, std::memory_order_release);
+				});
+				while (worker.poll_one()) {}
+
+				bool still_pending = w.template poll<false>();
+				IRIS_ASSERT(still_pending);
+				release_blocker.store(true, std::memory_order_release);
+				blocker.join();
+				w.resume();
+
+				for (size_t i = 0; i < 16 && task2_ran.load(std::memory_order_acquire) == 0; i++) {
+					worker.poll_one();
+				}
+				IRIS_ASSERT(task2_ran.load(std::memory_order_acquire) == 1);
+				while (w.poll()) {}
+			}
 		}
 
 		worker.terminate();
