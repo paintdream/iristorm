@@ -484,7 +484,7 @@ namespace iris {
 				return std::move(*this);
 			}
 
-			template <auto ptr, typename type_t = void, typename key_t>
+			template <auto ptr, typename type_t = void, typename key_t, typename ptr_type_t = decltype(ptr)>
 			ref_t& set(iris_lua_t lua, key_t&& key) & {
 				lua_State* L = lua.get_state();
 				stack_guard_t stack_guard(L);
@@ -501,7 +501,7 @@ namespace iris {
 				return *this;
 			}
 
-			template <auto ptr, typename type_t = void, typename key_t>
+			template <auto ptr, typename type_t = void, typename key_t, typename ptr_type_t = decltype(ptr)>
 			ref_t&& set(iris_lua_t lua, key_t&& key) && {
 				static_cast<ref_t*>(this)->set<ptr, type_t>(lua, std::forward<key_t>(key));
 				return std::move(*this);
@@ -1485,7 +1485,7 @@ namespace iris {
 			return ref_t(luaL_ref(L, LUA_REGISTRYINDEX));
 		}
 
-		template <auto value_t, typename type_t = void>
+		template <auto value_t, typename type_t = void, typename value_type_t = decltype(value_t)>
 		ref_t make_value() {
 			lua_State* L = state;
 			stack_guard_t guard(L);
@@ -1534,7 +1534,7 @@ namespace iris {
 		}
 
 		// set lua registry table
-		template <auto ptr, typename type_t = void, typename key_t>
+		template <auto ptr, typename type_t = void, typename key_t, typename ptr_type_t = decltype(ptr)>
 		reflection_t set_registry(key_t&& key) {
 			auto guard = write_fence();
 			lua_State* L = state;
@@ -1579,7 +1579,7 @@ namespace iris {
 		}
 
 		// set lua global table
-		template <auto value_t, typename type_t = void, typename... envs_t>
+		template <auto value_t, typename type_t = void, typename value_type_t = decltype(value_t), typename... envs_t>
 		reflection_t set_global(std::string_view key, envs_t&&... envs) {
 			auto guard = write_fence();
 			lua_State* L = state;
@@ -1606,7 +1606,9 @@ namespace iris {
 
 		// set 'current' lua table, usually used in lua_registar callbacks
 		// spec for constexpr ptr (methods, properties)
-		template <auto ptr, typename type_t = void, typename key_t, typename... envs_t>
+		// note: defaulted ptr_type_t = decltype(ptr) disambiguates template<auto> symbol mangling on MSVC 14.16 (VS2017),
+		// which otherwise encodes data-member pointers solely by byte offset without their owner/member type.
+		template <auto ptr, typename type_t = void, typename ptr_type_t = decltype(ptr), typename key_t, typename... envs_t>
 		reflection_t set_current(key_t&& key, envs_t&&... envs) {
 			auto guard = write_fence();
 
@@ -1648,7 +1650,7 @@ namespace iris {
 		// set 'current' lua table, binding a member container as an in-place proxy view:
 		// lua reads/writes go to the container embedded in the owner, no read-modify-write.
 		// const members get a read-only proxy, proxy methods are metatable-only
-		template <auto ptr, typename type_t = void, typename key_t>
+		template <auto ptr, typename type_t = void, typename key_t, typename ptr_type_t = decltype(ptr)>
 		reflection_t set_current_proxy(key_t&& key) {
 			static_assert(std::is_member_object_pointer_v<decltype(ptr)>, "set_current_proxy only accepts member object pointers.");
 
@@ -1671,7 +1673,7 @@ namespace iris {
 			} else {
 				push_variable(L, std::forward<key_t>(key));
 			}
-			lua_pushcclosure(L, &iris_lua_t::property_proxy_get_proxy<ptr, type_t>, 0);
+			lua_pushcclosure(L, &iris_lua_t::property_proxy_get_proxy<ptr, type_t, ptr_type_t>, 0);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
 
@@ -1681,7 +1683,7 @@ namespace iris {
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
 				push_variable(L, std::forward<key_t>(key));
-				lua_pushcclosure(L, &iris_lua_t::property_proxy_set_proxy<ptr, type_t>, 0);
+				lua_pushcclosure(L, &iris_lua_t::property_proxy_set_proxy<ptr, type_t, ptr_type_t>, 0);
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
 			}
@@ -1691,7 +1693,7 @@ namespace iris {
 
 		// set 'current' lua table, binding a computed property to custom getter/setter
 		// functions: lua reads a.x -> getter(object), writes a.x = v -> setter(object, v)
-		template <auto getter, auto setter = nullptr, typename type_t = void, typename key_t>
+		template <auto getter, auto setter = nullptr, typename type_t = void, typename key_t, typename getter_type_t = decltype(getter), typename setter_type_t = decltype(setter)>
 		reflection_t set_current_prop(key_t&& key) {
 			static_assert(std::is_member_function_pointer_v<decltype(getter)> || (std::is_pointer_v<decltype(getter)> && std::is_function_v<std::remove_pointer_t<decltype(getter)>>), "A property getter must be a member or free function pointer.");
 
@@ -1707,7 +1709,7 @@ namespace iris {
 			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
 			push_variable(L, key);
-			lua_pushcclosure(L, &iris_lua_t::property_custom_get_proxy<getter, type_t>, 0);
+			lua_pushcclosure(L, &iris_lua_t::property_custom_get_proxy<getter, type_t, getter_type_t>, 0);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
 
@@ -1721,7 +1723,7 @@ namespace iris {
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
 
 				push_variable(L, std::forward<key_t>(key));
-				lua_pushcclosure(L, &iris_lua_t::property_custom_set_proxy<setter, type_t>, 0);
+				lua_pushcclosure(L, &iris_lua_t::property_custom_set_proxy<setter, type_t, setter_type_t>, 0);
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
 			} else {
@@ -1755,7 +1757,7 @@ namespace iris {
 			return set_current_new_internal<ptr>(ptr, std::forward<key_t>(key), std::forward<envs_t>(envs)...);
 		}
 
-		template <auto ptr, typename type_t = void, typename key_t, typename... envs_t>
+		template <auto ptr, typename type_t = void, typename ptr_type_t = decltype(ptr), typename key_t, typename... envs_t>
 		reflection_t set_current_overload(key_t&& key, envs_t&&... envs) {
 			auto guard = write_fence();
 
@@ -1894,7 +1896,7 @@ namespace iris {
 			return push_variable(state, std::forward<value_t>(value));
 		}
 
-		template <auto ptr, typename type_t = void, typename... args_t>
+		template <auto ptr, typename type_t = void, typename ptr_type_t = decltype(ptr), typename... args_t>
 		reflection_t native_push_variable(args_t&&... args) {
 			auto guard = write_fence();
 			return push_variable<ptr, type_t>(state, std::forward<args_t>(args)...);
@@ -2717,7 +2719,7 @@ namespace iris {
 		}
 
 		// four specs for [const][noexcept] method definition
-		template <auto ptr, typename subtype_t>
+		template <auto ptr, typename subtype_t, typename ptr_type_t = decltype(ptr)>
 		static void check_matched_class_type(lua_State* L) {
 			if constexpr (std::is_member_function_pointer_v<decltype(ptr)> || std::is_member_object_pointer_v<decltype(ptr)>) {
 				check_matched_member_class_type<subtype_t>(L, ptr);
@@ -2762,24 +2764,29 @@ namespace iris {
 #endif
 		}
 
-		template <auto method, typename subtype_t, typename object_t, typename return_t, typename type_t, typename... args_t, typename... envs_t>
-		static reflection_t push_method(lua_State* L, object_t&& object, return_t(type_t::*)(args_t...), envs_t&&... envs) {
-			return push_method_internal<method, subtype_t, object_t, return_t, type_t, args_t...>(L, std::forward<object_t>(object), std::forward<envs_t>(envs)...);
-		}
+		template <typename ptr_t>
+		struct push_method_dispatcher_t;
 
-		template <auto method, typename subtype_t, typename object_t, typename return_t, typename type_t, typename... args_t, typename... envs_t>
-		static reflection_t push_method(lua_State* L, object_t&& object, return_t(type_t::*)(args_t...) noexcept, envs_t&&... envs) {
-			return push_method_internal<method, subtype_t, object_t, return_t, type_t, args_t...>(L, std::forward<object_t>(object), std::forward<envs_t>(envs)...);
-		}
+		template <typename return_t, typename type_t, typename... args_t>
+		struct push_method_dispatcher_t<return_t(type_t::*)(args_t...)> {
+			template <auto method, typename subtype_t, typename object_t, typename... envs_t>
+			static reflection_t push(lua_State* L, object_t&& object, envs_t&&... envs) {
+				return iris_lua_t::push_method_internal<method, subtype_t, object_t, return_t, type_t, args_t...>(L, std::forward<object_t>(object), std::forward<envs_t>(envs)...);
+			}
+		};
 
-		template <auto method, typename subtype_t, typename object_t, typename return_t, typename type_t, typename... args_t, typename... envs_t>
-		static reflection_t push_method(lua_State* L, object_t&& object, return_t(type_t::*)(args_t...) const, envs_t&&... envs) {
-			return push_method_internal<method, subtype_t, object_t, return_t, type_t, args_t...>(L, std::forward<object_t>(object), std::forward<envs_t>(envs)...);
-		}
+		template <typename return_t, typename type_t, typename... args_t>
+		struct push_method_dispatcher_t<return_t(type_t::*)(args_t...) noexcept> : push_method_dispatcher_t<return_t(type_t::*)(args_t...)> {};
 
-		template <auto method, typename subtype_t, typename object_t, typename return_t, typename type_t, typename... args_t, typename... envs_t>
-		static reflection_t push_method(lua_State* L, object_t&& object, return_t(type_t::*)(args_t...) const noexcept, envs_t&&... envs) {
-			return push_method_internal<method, subtype_t, object_t, return_t, type_t, args_t...>(L, std::forward<object_t>(object), std::forward<envs_t>(envs)...);
+		template <typename return_t, typename type_t, typename... args_t>
+		struct push_method_dispatcher_t<return_t(type_t::*)(args_t...) const> : push_method_dispatcher_t<return_t(type_t::*)(args_t...)> {};
+
+		template <typename return_t, typename type_t, typename... args_t>
+		struct push_method_dispatcher_t<return_t(type_t::*)(args_t...) const noexcept> : push_method_dispatcher_t<return_t(type_t::*)(args_t...)> {};
+
+		template <auto method, typename subtype_t, typename object_t, typename... envs_t>
+		static reflection_t push_method(lua_State* L, object_t&& object, envs_t&&... envs) {
+			return push_method_dispatcher_t<remove_cvref_t<decltype(method)>>::template push<method, subtype_t>(L, std::forward<object_t>(object), std::forward<envs_t>(envs)...);
 		}
 
 		template <auto method, typename subtype_t, typename object_t, typename return_t, typename type_t, typename... args_t, typename... envs_t>
@@ -2791,14 +2798,23 @@ namespace iris {
 			}
 		}
 
-		template <auto function, typename return_t, typename... args_t, typename... envs_t>
-		static reflection_t push_function(lua_State* L, return_t(*)(args_t...), envs_t&&... envs) {
-			return push_function_internal<function, return_t, false, args_t...>(L, std::forward<envs_t>(envs)...);
-		}
+		template <typename ptr_t>
+		struct push_function_dispatcher_t;
 
-		template <auto function, typename return_t, typename... args_t, typename... envs_t>
-		static reflection_t push_function(lua_State* L, return_t(*)(args_t...) noexcept, envs_t&&... envs) {
-			return push_function_internal<function, return_t, false, args_t...>(L, std::forward<envs_t>(envs)...);
+		template <typename return_t, typename... args_t>
+		struct push_function_dispatcher_t<return_t(*)(args_t...)> {
+			template <auto function, typename... envs_t>
+			static reflection_t push(lua_State* L, envs_t&&... envs) {
+				return iris_lua_t::push_function_internal<function, return_t, false, args_t...>(L, std::forward<envs_t>(envs)...);
+			}
+		};
+
+		template <typename return_t, typename... args_t>
+		struct push_function_dispatcher_t<return_t(*)(args_t...) noexcept> : push_function_dispatcher_t<return_t(*)(args_t...)> {};
+
+		template <auto function, typename... envs_t>
+		static reflection_t push_function(lua_State* L, envs_t&&... envs) {
+			return push_function_dispatcher_t<remove_cvref_t<decltype(function)>>::template push<function>(L, std::forward<envs_t>(envs)...);
 		}
 
 		template <auto function, typename return_t, bool use_this, typename... args_t, typename... envs_t>
@@ -2864,9 +2880,9 @@ namespace iris {
 			return &IRIS_LUA_REFLECTION<prop, std::add_const_t<value_t>>;
 		}
 
-		template <auto prop, typename type_t>
+		template <auto prop, typename type_t, typename prop_type_t = decltype(prop)>
 		static void push_property_get_internal(lua_State* L) {
-			lua_pushcclosure(L, &iris_lua_t::property_get_proxy<prop, type_t>, 0);
+			lua_pushcclosure(L, &iris_lua_t::property_get_proxy<prop, type_t, prop_type_t>, 0);
 		}
 
 		template <auto prop, typename subtype_t, typename type_t, typename value_t>
@@ -2875,9 +2891,9 @@ namespace iris {
 			return &IRIS_LUA_REFLECTION<prop, std::remove_const_t<value_t>>;
 		}
 
-		template <auto prop, typename type_t>
+		template <auto prop, typename type_t, typename prop_type_t = decltype(prop)>
 		static void push_property_set_internal(lua_State* L) {
-			lua_pushcclosure(L, &iris_lua_t::property_set_proxy<prop, type_t>, 0);
+			lua_pushcclosure(L, &iris_lua_t::property_set_proxy<prop, type_t, prop_type_t>, 0);
 		}
 
 		// four specs for [const][noexcept] method definition
@@ -3954,9 +3970,9 @@ namespace iris {
 			return 1;
 		}
 
-		template <auto prop, typename type_t>
+		template <auto prop, typename type_t, typename prop_type_t = decltype(prop)>
 		static int property_get_proxy(lua_State* L) {
-			return property_get_proxy_dispatch<decltype(prop), type_t>(L, prop);
+			return property_get_proxy_dispatch<prop_type_t, type_t>(L, prop);
 		}
 
 		template <typename prop_t, typename type_t>
@@ -3973,9 +3989,9 @@ namespace iris {
 			}
 		}
 
-		template <auto prop, typename type_t>
+		template <auto prop, typename type_t, typename prop_type_t = decltype(prop)>
 		static int property_set_proxy(lua_State* L) {
-			return property_set_proxy_dispatch<decltype(prop), type_t>(L, prop);
+			return property_set_proxy_dispatch<prop_type_t, type_t>(L, prop);
 		}
 
 		// decompose member/free function pointers used by set_current_prop
@@ -4008,7 +4024,7 @@ namespace iris {
 		};
 
 		// __get entry generated by set_current_prop: calls a custom getter
-		template <auto getter, typename subtype_t>
+		template <auto getter, typename subtype_t, typename getter_type_t = decltype(getter)>
 		static int property_custom_get_proxy(lua_State* L) {
 			using traits_t = member_callable_traits_t<decltype(getter)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
@@ -4130,7 +4146,7 @@ namespace iris {
 		}
 
 		// __set entry generated by set_current_prop: calls a custom setter
-		template <auto setter, typename subtype_t>
+		template <auto setter, typename subtype_t, typename setter_type_t = decltype(setter)>
 		static int property_custom_set_proxy(lua_State* L) {
 			using traits_t = member_callable_traits_t<decltype(setter)>;
 			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value,
@@ -4166,7 +4182,7 @@ namespace iris {
 		};
 
 		// __get entry generated by set_current_proxy: pushes a proxy over the member container
-		template <auto ptr, typename subtype_t>
+		template <auto ptr, typename subtype_t, typename ptr_type_t = decltype(ptr)>
 		static int property_proxy_get_proxy(lua_State* L) {
 			using traits_t = member_object_traits_t<decltype(ptr)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
@@ -4179,7 +4195,7 @@ namespace iris {
 
 		// __set entry generated by set_current_proxy: whole-container assignment,
 		// accepting a proxy of the same container type or a lua table
-		template <auto ptr, typename subtype_t>
+		template <auto ptr, typename subtype_t, typename ptr_type_t = decltype(ptr)>
 		static int property_proxy_set_proxy(lua_State* L) {
 			using traits_t = member_object_traits_t<decltype(ptr)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
@@ -4309,9 +4325,9 @@ namespace iris {
 				if constexpr (std::is_convertible_v<decltype(ptr), int (*)(lua_State*)> || std::is_convertible_v<decltype(ptr), int (*)(lua_State*) noexcept>) {
 					return push_native(L, ptr, std::forward<envs_t>(envs)...);
 				} else if constexpr (std::is_member_function_pointer_v<decltype(ptr)>) {
-					return push_method<ptr, type_t>(L, std::nullptr_t(), ptr, std::forward<envs_t>(envs)...);
+					return push_method<ptr, type_t>(L, std::nullptr_t(), std::forward<envs_t>(envs)...);
 				} else {
-					return push_function<ptr>(L, ptr, std::forward<envs_t>(envs)...);
+					return push_function<ptr>(L, std::forward<envs_t>(envs)...);
 				}
 			};
 
@@ -4326,7 +4342,7 @@ namespace iris {
 		static reflection_t push_variable(lua_State* L, type_t&& variable, first_t&& first, envs_t&&... envs) {
 			using value_t = remove_cvref_t<type_t>;
 			auto executor = [&](lua_State* L, first_t&& first, envs_t&&... envs) {
-				return push_method<&value_t::operator (), void>(L, std::forward<type_t>(variable), &value_t::operator (), std::forward<first_t>(first), std::forward<envs_t>(envs)...);
+				return push_method<&value_t::operator (), void>(L, std::forward<type_t>(variable), std::forward<first_t>(first), std::forward<envs_t>(envs)...);
 			};
 
 			if constexpr (iris_lua_traits_t<decltype(&value_t::operator ())>::value) {
@@ -4451,7 +4467,7 @@ namespace iris {
 					return push_variable(L, nullptr);
 				}
 			} else if constexpr (is_functor<value_t>::value) {
-				return push_method<&value_t::operator (), void>(L, std::forward<type_t>(variable), &value_t::operator ());
+				return push_method<&value_t::operator (), void>(L, std::forward<type_t>(variable));
 			} else {
 				// by default, force iris_lua_traits_t
 				guard.append(iris_lua_traits_t<value_t>::type::lua_tostack(iris_lua_t(L), std::forward<type_t>(variable)) - 1);
