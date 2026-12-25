@@ -36,6 +36,7 @@ static void test_proxy_views(lua_t lua);
 static void test_queue_faces(lua_t lua);
 static void test_shared_elements(lua_t lua);
 static void test_lua_p0_p1_regressions(lua_t lua);
+static void test_enum_binding(lua_t lua);
 static void test_multi_vm_concurrency();
 
 struct vector3 {
@@ -1087,6 +1088,7 @@ int main(void) {
 	test_queue_faces(lua);
 	test_shared_elements(lua);
 	test_lua_p0_p1_regressions(lua);
+	test_enum_binding(lua);
 
 	lua_close(L);
 	IRIS_ASSERT(ref_count.load(std::memory_order_acquire) == 0);
@@ -2594,4 +2596,306 @@ static void test_multi_vm_concurrency() {
 	IRIS_ASSERT(shared_counter_t::live_count.load(std::memory_order_acquire) == 0);
 	printf("lua multi-VM concurrency demo passed!\n");
 #endif
+}
+
+namespace enum_test {
+	enum class color_t {
+		Red = 0,
+		Green = 1,
+		Blue = 2
+	};
+
+	enum legacy_mode_t : int {
+		LegacyNeg = -3,
+		LegacyZero = 0,
+		LegacyPos = 7
+	};
+
+	enum unscoped_plain_t {
+		PlainA = 0,
+		PlainB = 1,
+		PlainC = 2
+	};
+
+	enum class perm_t : uint32_t {
+		None = 0,
+		Read = 1u << 0,
+		Write = 1u << 1,
+		Exec = 1u << 2,
+		ReadWrite = Read | Write,
+		Admin = 1u << 16,
+		HighBit = 1u << 31
+	};
+
+	inline constexpr perm_t operator|(perm_t a, perm_t b) noexcept {
+		return static_cast<perm_t>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+	}
+
+	enum class big_flags_t : uint64_t {
+		Low = 1ULL << 0,
+		Top63 = 1ULL << 63
+	};
+
+	inline constexpr big_flags_t operator|(big_flags_t a, big_flags_t b) noexcept {
+		return static_cast<big_flags_t>(static_cast<uint64_t>(a) | static_cast<uint64_t>(b));
+	}
+
+	enum raw_flags_t : uint32_t {
+		RawA = 1u << 0,
+		RawB = 1u << 3
+	};
+
+	enum class sparse_code_t {
+		CodeA = 1000,
+		CodeB = 1020
+	};
+
+	enum class int_enum_t {
+		First = 10,
+		Second = 20
+	};
+
+	struct holder_t {
+		color_t color = color_t::Red;
+		perm_t perm = perm_t::None;
+		std::map<color_t, int> color_scores;
+		std::map<perm_t, int> perm_scores;
+		std::vector<color_t> palette;
+
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current<&holder_t::color>("color");
+			lua.set_current<&holder_t::perm>("perm");
+			lua.set_current_proxy<&holder_t::color_scores>("color_scores");
+			lua.set_current_proxy<&holder_t::perm_scores>("perm_scores");
+			lua.set_current_proxy<&holder_t::palette>("palette");
+		}
+	};
+}
+
+namespace iris {
+	template <>
+	struct iris_enum_traits_t<enum_test::raw_flags_t> {
+		static constexpr bool is_flags = true;
+	};
+
+	template <>
+	struct iris_enum_traits_t<enum_test::sparse_code_t> {
+		static constexpr int min = 1000;
+		static constexpr int max = 1025;
+	};
+
+	template <>
+	struct iris_enum_traits_t<enum_test::int_enum_t> {
+		static constexpr bool is_string = false;
+	};
+}
+
+static void test_enum_binding(lua_t lua) {
+	using namespace enum_test;
+
+	lua.set_global("echo_color", [](color_t c) -> color_t { return c; });
+	lua.set_global("invalid_color", []() -> color_t { return static_cast<color_t>(99); });
+	lua.set_global("echo_legacy", [](legacy_mode_t m) -> legacy_mode_t { return m; });
+	lua.set_global("echo_plain", [](unscoped_plain_t p) -> unscoped_plain_t { return p; });
+	lua.set_global("echo_perm", [](perm_t p) -> perm_t { return p; });
+	lua.set_global("invalid_perm", []() -> perm_t { return static_cast<perm_t>(1u << 10); });
+	lua.set_global("echo_big64", [](big_flags_t f) -> big_flags_t { return f; });
+	lua.set_global("echo_raw_flags", [](raw_flags_t f) -> raw_flags_t { return f; });
+	lua.set_global("echo_sparse", [](sparse_code_t s) -> sparse_code_t { return s; });
+	lua.set_global("echo_int_enum", [](int_enum_t e) -> int_enum_t { return e; });
+
+	lua.set_global("sum_color_map", [](std::map<color_t, int> m) -> std::map<color_t, int> {
+		for (auto& kv : m) {
+			kv.second += 1;
+		}
+		return m;
+	});
+	lua.set_global("echo_perm_map", [](std::map<perm_t, std::string> m) -> std::map<perm_t, std::string> {
+		return m;
+	});
+	lua.set_global("echo_color_vec", [](std::vector<color_t> v) -> std::vector<color_t> {
+		return v;
+	});
+	lua.set_global("echo_perm_vec", [](std::vector<perm_t> v) -> std::vector<perm_t> {
+		return v;
+	});
+	lua.set_global("echo_enum_tuple", [](std::tuple<color_t, perm_t> t) -> std::tuple<color_t, perm_t> {
+		return t;
+	});
+
+	auto holder_type = lua.make_type<holder_t>();
+	auto holder = lua.make_object<holder_t>(holder_type);
+	holder->color_scores[color_t::Red] = 10;
+	holder->perm_scores[perm_t::Read | perm_t::Write] = 77;
+	holder->palette = { color_t::Red, color_t::Blue };
+	lua.set_global("enum_holder", holder);
+
+	// C++ ref_t get/set with enum keys
+	auto tbl = lua.make_table([](lua_t) {});
+	tbl.set(lua, color_t::Green, 42);
+	tbl.set(lua, perm_t::Read | perm_t::Admin, "ok");
+	IRIS_ASSERT(tbl.get<int>(lua, color_t::Green).value() == 42);
+	IRIS_ASSERT(tbl.get<int>(lua, "Green").value() == 42);
+	IRIS_ASSERT(tbl.get<std::string>(lua, perm_t::Read | perm_t::Admin).value() == "ok");
+	IRIS_ASSERT(tbl.get<std::string>(lua, "Read|Admin").value() == "ok");
+	lua.deref(std::move(tbl));
+
+	auto res = lua.call<void>(lua.load(R"lua(
+		-- 1. Basic scoped enum: strict string round-trip
+		assert(echo_color("Red") == "Red")
+		assert(echo_color("Green") == "Green")
+		assert(echo_color("Blue") == "Blue")
+		assert(invalid_color() == nil)
+
+		-- Strict rejection: case mismatch, spaces, unknown, numbers, tables, nil
+		assert(not pcall(echo_color, "red"))
+		assert(not pcall(echo_color, "RED"))
+		assert(not pcall(echo_color, " Red"))
+		assert(not pcall(echo_color, "Red "))
+		assert(not pcall(echo_color, "Yellow"))
+		assert(not pcall(echo_color, ""))
+		assert(not pcall(echo_color, 0))
+		assert(not pcall(echo_color, 1))
+		assert(not pcall(echo_color, true))
+		assert(not pcall(echo_color, { "Red" }))
+		assert(not pcall(echo_color, nil))
+
+		-- 2. Unscoped enums (negative and non-fixed)
+		assert(echo_legacy("LegacyNeg") == "LegacyNeg")
+		assert(echo_legacy("LegacyZero") == "LegacyZero")
+		assert(echo_legacy("LegacyPos") == "LegacyPos")
+		assert(not pcall(echo_legacy, -3))
+		assert(not pcall(echo_legacy, "legacyneg"))
+
+		assert(echo_plain("PlainA") == "PlainA")
+		assert(echo_plain("PlainC") == "PlainC")
+		assert(not pcall(echo_plain, 0))
+		assert(not pcall(echo_plain, "PlainD"))
+
+		-- 3. Bitmask enum (Option C: "A | B" string + string array table)
+		assert(echo_perm("None") == "None")
+		assert(echo_perm("") == "None")
+		assert(echo_perm({}) == "None")
+		assert(echo_perm("Read") == "Read")
+		assert(echo_perm("Read|Write") == "Read|Write")
+		assert(echo_perm(" Write | Read ") == "Read|Write")
+		assert(echo_perm("ReadWrite | Exec | Admin | HighBit") == "Read|Write|Exec|Admin|HighBit")
+		assert(echo_perm({ "HighBit", "Read", "Admin" }) == "Read|Admin|HighBit")
+		assert(echo_perm({ "Read | Write", "Exec" }) == "Read|Write|Exec")
+		assert(invalid_perm() == nil)
+
+		-- Bitmask strict rejections
+		assert(not pcall(echo_perm, 0))
+		assert(not pcall(echo_perm, 1))
+		assert(not pcall(echo_perm, "read"))
+		assert(not pcall(echo_perm, "Read|Unknown"))
+		assert(not pcall(echo_perm, "|"))
+		assert(not pcall(echo_perm, "Read|"))
+		assert(not pcall(echo_perm, "|Write"))
+		assert(not pcall(echo_perm, "Read||Write"))
+		assert(not pcall(echo_perm, "Read | | Write"))
+		assert(not pcall(echo_perm, "   "))
+		assert(not pcall(echo_perm, { "Read", "bad" }))
+		assert(not pcall(echo_perm, { "Read", 1 }))
+		assert(not pcall(echo_perm, { "Read", "" }))
+		assert(not pcall(echo_perm, { a = "Read" }))
+		assert(not pcall(echo_perm, { [1] = "Read", [3] = "Write" }))
+
+		-- 4. 64-bit bitmask without 0 enumerator
+		assert(echo_big64("") == "")
+		assert(echo_big64({}) == "")
+		assert(echo_big64("Low | Top63") == "Low|Top63")
+		assert(echo_big64({ "Top63", "Low" }) == "Low|Top63")
+		assert(not pcall(echo_big64, "None"))
+		assert(not pcall(echo_big64, 1))
+
+		-- 5. Explicit traits: is_flags, custom min/max, is_string=false opt-out
+		assert(echo_raw_flags("RawB | RawA") == "RawA|RawB")
+		assert(echo_raw_flags({ "RawA", "RawB" }) == "RawA|RawB")
+		assert(echo_sparse("CodeA") == "CodeA")
+		assert(echo_sparse("CodeB") == "CodeB")
+		assert(not pcall(echo_sparse, 1000))
+		assert(echo_int_enum(10) == 10)
+		assert(echo_int_enum(20) == 20)
+		assert(not pcall(echo_int_enum, "First"))
+
+		-- 6. Maps, vectors, tuples with enum keys & values
+		local m = sum_color_map({ Red = 1, Blue = 5 })
+		assert(m.Red == 2 and m.Blue == 6)
+		assert(not pcall(sum_color_map, { Red = 1, InvalidColor = 2 }))
+		assert(not pcall(sum_color_map, { [0] = 1 }))
+
+		local pm = echo_perm_map({ ["Write | Read"] = "rw", Admin = "adm" })
+		assert(pm["Read|Write"] == "rw" and pm["Admin"] == "adm")
+		assert(not pcall(echo_perm_map, { ["Read|Bad"] = "x" }))
+
+		local cv = echo_color_vec({ "Red", "Green", "Blue" })
+		assert(#cv == 3 and cv[1] == "Red" and cv[2] == "Green" and cv[3] == "Blue")
+		assert(not pcall(echo_color_vec, { "Red", "Bad" }))
+		assert(not pcall(echo_color_vec, { "Red", 1 }))
+
+		local pv = echo_perm_vec({ "Read | Write", { "Exec", "Admin" } })
+		assert(#pv == 2 and pv[1] == "Read|Write" and pv[2] == "Exec|Admin")
+		assert(not pcall(echo_perm_vec, { "Read", "Bad" }))
+
+		local tup = echo_enum_tuple({ "Green", { "Read", "Exec" } })
+		assert(tup[1] == "Green" and tup[2] == "Read|Exec")
+		assert(not pcall(echo_enum_tuple, { "Bad", "Read" }))
+		assert(not pcall(echo_enum_tuple, { "Green", "Bad" }))
+
+		-- 7. Object properties & proxy_view_t with enum keys & values
+		assert(enum_holder.color == "Red")
+		enum_holder.color = "Blue"
+		assert(enum_holder.color == "Blue")
+		assert(not pcall(function() enum_holder.color = "Bad" end))
+		assert(not pcall(function() enum_holder.color = 0 end))
+		assert(enum_holder.color == "Blue")
+
+		enum_holder.perm = { "Read", "HighBit" }
+		assert(enum_holder.perm == "Read|HighBit")
+		enum_holder.perm = "Exec | Write"
+		assert(enum_holder.perm == "Write|Exec")
+		assert(not pcall(function() enum_holder.perm = "Write|Bad" end))
+		assert(enum_holder.perm == "Write|Exec")
+
+		-- Map proxy with enum key
+		assert(enum_holder.color_scores["Red"] == 10)
+		assert(enum_holder.color_scores["Green"] == nil)
+		assert(enum_holder.color_scores["InvalidKey"] == nil)
+		enum_holder.color_scores["Green"] = 25
+		assert(enum_holder.color_scores["Green"] == 25)
+		assert(not pcall(function() enum_holder.color_scores["InvalidKey"] = 5 end))
+		assert(not pcall(function() enum_holder.color_scores[0] = 5 end))
+
+		-- Map proxy with bitmask enum key
+		assert(enum_holder.perm_scores["Read|Write"] == 77)
+		assert(enum_holder.perm_scores[" Write | Read "] == 77)
+		enum_holder.perm_scores["Admin | Exec"] = 99
+		assert(enum_holder.perm_scores["Exec|Admin"] == 99)
+		assert(not pcall(function() enum_holder.perm_scores["Read|Bad"] = 1 end))
+
+		-- Whole-container property assignment validates enum keys/values
+		enum_holder.color_scores = { Blue = 88 }
+		assert(enum_holder.color_scores["Blue"] == 88 and enum_holder.color_scores["Red"] == nil)
+		assert(not pcall(function() enum_holder.color_scores = { Bad = 1 } end))
+		assert(enum_holder.color_scores["Blue"] == 88)
+
+		-- Sequence proxy with enum elements
+		assert(enum_holder.palette[1] == "Red" and enum_holder.palette[2] == "Blue")
+		enum_holder.palette[2] = "Green"
+		assert(enum_holder.palette[2] == "Green")
+		assert(not pcall(function() enum_holder.palette[2] = "Bad" end))
+		getmetatable(enum_holder.palette).push_back(enum_holder.palette, "Blue")
+		assert(#enum_holder.palette == 3 and enum_holder.palette[3] == "Blue")
+		assert(not pcall(function() getmetatable(enum_holder.palette).push_back(enum_holder.palette, "Bad") end))
+	)lua").value());
+	if (!res) {
+		fprintf(stderr, "test_enum_binding error: %s\n", res.message.c_str());
+		IRIS_ASSERT(false);
+	}
+
+	lua.set_global("enum_holder", nullptr);
+	lua.deref(std::move(holder));
+	lua.deref(std::move(holder_type));
+	printf("lua enum binding demo passed!\n");
 }

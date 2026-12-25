@@ -1116,6 +1116,326 @@ static void test_multi_vm_concurrency() {
 }
 #endif
 
+namespace qjs_enum_test {
+	enum class color_t {
+		Red = 0,
+		Green = 1,
+		Blue = 2
+	};
+
+	enum legacy_mode_t : int {
+		LegacyNeg = -3,
+		LegacyZero = 0,
+		LegacyPos = 7
+	};
+
+	enum unscoped_plain_t {
+		PlainA = 0,
+		PlainB = 1,
+		PlainC = 2
+	};
+
+	enum class perm_t : uint32_t {
+		None = 0,
+		Read = 1u << 0,
+		Write = 1u << 1,
+		Exec = 1u << 2,
+		ReadWrite = Read | Write,
+		Admin = 1u << 16,
+		HighBit = 1u << 31
+	};
+
+	inline constexpr perm_t operator|(perm_t a, perm_t b) noexcept {
+		return static_cast<perm_t>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+	}
+
+	enum class big_flags_t : uint64_t {
+		Low = 1ULL << 0,
+		Top63 = 1ULL << 63
+	};
+
+	inline constexpr big_flags_t operator|(big_flags_t a, big_flags_t b) noexcept {
+		return static_cast<big_flags_t>(static_cast<uint64_t>(a) | static_cast<uint64_t>(b));
+	}
+
+	enum raw_flags_t : uint32_t {
+		RawA = 1u << 0,
+		RawB = 1u << 3
+	};
+
+	enum class sparse_code_t {
+		CodeA = 1000,
+		CodeB = 1020
+	};
+
+	enum class int_enum_t {
+		First = 10,
+		Second = 20
+	};
+
+	struct holder_t {
+		color_t color = color_t::Red;
+		perm_t perm = perm_t::None;
+		std::map<color_t, int> color_scores;
+		std::map<perm_t, int> perm_scores;
+		std::vector<color_t> palette;
+
+		static void js_registar(js_t js, std::nullptr_t) {
+			js.set_current<&holder_t::color>("color");
+			js.set_current<&holder_t::perm>("perm");
+			js.set_current_proxy<&holder_t::color_scores>("color_scores");
+			js.set_current_proxy<&holder_t::perm_scores>("perm_scores");
+			js.set_current_proxy<&holder_t::palette>("palette");
+		}
+	};
+}
+
+namespace iris {
+	template <>
+	struct iris_enum_traits_t<qjs_enum_test::raw_flags_t> {
+		static constexpr bool is_flags = true;
+	};
+
+	template <>
+	struct iris_enum_traits_t<qjs_enum_test::sparse_code_t> {
+		static constexpr int min = 1000;
+		static constexpr int max = 1025;
+	};
+
+	template <>
+	struct iris_enum_traits_t<qjs_enum_test::int_enum_t> {
+		static constexpr bool is_string = false;
+	};
+}
+
+static void test_enum_binding(js_t js) {
+	using namespace qjs_enum_test;
+
+	js.set_global("echo_color", [](color_t c) -> color_t { return c; });
+	js.set_global("invalid_color", []() -> color_t { return static_cast<color_t>(99); });
+	js.set_global("echo_legacy", [](legacy_mode_t m) -> legacy_mode_t { return m; });
+	js.set_global("echo_plain", [](unscoped_plain_t p) -> unscoped_plain_t { return p; });
+	js.set_global("echo_perm", [](perm_t p) -> perm_t { return p; });
+	js.set_global("invalid_perm", []() -> perm_t { return static_cast<perm_t>(1u << 10); });
+	js.set_global("echo_big64", [](big_flags_t f) -> big_flags_t { return f; });
+	js.set_global("echo_raw_flags", [](raw_flags_t f) -> raw_flags_t { return f; });
+	js.set_global("echo_sparse", [](sparse_code_t s) -> sparse_code_t { return s; });
+	js.set_global("echo_int_enum", [](int_enum_t e) -> int_enum_t { return e; });
+
+	js.set_global("sum_color_map", [](std::map<color_t, int> m) -> std::map<color_t, int> {
+		for (auto& kv : m) {
+			kv.second += 1;
+		}
+		return m;
+	});
+	js.set_global("echo_perm_map", [](std::map<perm_t, std::string> m) -> std::map<perm_t, std::string> {
+		return m;
+	});
+	js.set_global("echo_color_vec", [](std::vector<color_t> v) -> std::vector<color_t> {
+		return v;
+	});
+	js.set_global("echo_perm_vec", [](std::vector<perm_t> v) -> std::vector<perm_t> {
+		return v;
+	});
+	js.set_global("echo_enum_tuple", [](std::tuple<color_t, perm_t> t) -> std::tuple<color_t, perm_t> {
+		return t;
+	});
+
+	auto holder_type = js.make_type<holder_t>();
+	auto holder = js.make_object<holder_t>(holder_type);
+	holder->color_scores[color_t::Red] = 10;
+	holder->perm_scores[perm_t::Read | perm_t::Write] = 77;
+	holder->palette = { color_t::Red, color_t::Blue };
+	js.set_global("enum_holder", holder);
+
+	// C++ ref_t get/set with enum keys
+	auto obj = js.make_table([](js_t) {});
+	obj.set(js, color_t::Green, 42);
+	obj.set(js, perm_t::Read | perm_t::Admin, "ok");
+	IRIS_ASSERT(obj.get<int>(js, color_t::Green).value() == 42);
+	IRIS_ASSERT(obj.get<int>(js, "Green").value() == 42);
+	IRIS_ASSERT(obj.get<std::string>(js, perm_t::Read | perm_t::Admin).value() == "ok");
+	IRIS_ASSERT(obj.get<std::string>(js, "Read|Admin").value() == "ok");
+
+	auto res = js.eval<void>(R"js(
+		function assertEq(a, b, msg) {
+			if (a !== b) throw new Error((msg || "assertEq failed") + ": " + String(a) + " !== " + String(b));
+		}
+		function assertThrows(fn, msg) {
+			let threw = false;
+			try { fn(); } catch (e) { threw = true; }
+			if (!threw) throw new Error(msg || "expected throw");
+		}
+
+		// 1. Basic scoped enum: strict string round-trip
+		assertEq(echo_color("Red"), "Red");
+		assertEq(echo_color("Green"), "Green");
+		assertEq(echo_color("Blue"), "Blue");
+		assertEq(invalid_color(), null);
+
+		assertThrows(() => echo_color("red"));
+		assertThrows(() => echo_color("RED"));
+		assertThrows(() => echo_color(" Red"));
+		assertThrows(() => echo_color("Red "));
+		assertThrows(() => echo_color("Yellow"));
+		assertThrows(() => echo_color(""));
+		assertThrows(() => echo_color(0));
+		assertThrows(() => echo_color(1));
+		assertThrows(() => echo_color(true));
+		assertThrows(() => echo_color(["Red"]));
+		assertThrows(() => echo_color(null));
+
+		// 2. Unscoped enums
+		assertEq(echo_legacy("LegacyNeg"), "LegacyNeg");
+		assertEq(echo_legacy("LegacyZero"), "LegacyZero");
+		assertEq(echo_legacy("LegacyPos"), "LegacyPos");
+		assertThrows(() => echo_legacy(-3));
+		assertThrows(() => echo_legacy("legacyneg"));
+
+		assertEq(echo_plain("PlainA"), "PlainA");
+		assertEq(echo_plain("PlainC"), "PlainC");
+		assertThrows(() => echo_plain(0));
+		assertThrows(() => echo_plain("PlainD"));
+
+		// 3. Bitmask enum (Option C: "A | B" string + string Array)
+		assertEq(echo_perm("None"), "None");
+		assertEq(echo_perm(""), "None");
+		assertEq(echo_perm([]), "None");
+		assertEq(echo_perm("Read"), "Read");
+		assertEq(echo_perm("Read|Write"), "Read|Write");
+		assertEq(echo_perm(" Write | Read "), "Read|Write");
+		assertEq(echo_perm("ReadWrite | Exec | Admin | HighBit"), "Read|Write|Exec|Admin|HighBit");
+		assertEq(echo_perm(["HighBit", "Read", "Admin"]), "Read|Admin|HighBit");
+		assertEq(echo_perm(["Read | Write", "Exec"]), "Read|Write|Exec");
+		assertEq(invalid_perm(), null);
+
+		assertThrows(() => echo_perm(0));
+		assertThrows(() => echo_perm(1));
+		assertThrows(() => echo_perm("read"));
+		assertThrows(() => echo_perm("Read|Unknown"));
+		assertThrows(() => echo_perm("|"));
+		assertThrows(() => echo_perm("Read|"));
+		assertThrows(() => echo_perm("|Write"));
+		assertThrows(() => echo_perm("Read||Write"));
+		assertThrows(() => echo_perm("Read | | Write"));
+		assertThrows(() => echo_perm("   "));
+		assertThrows(() => echo_perm(["Read", "bad"]));
+		assertThrows(() => echo_perm(["Read", 1]));
+		assertThrows(() => echo_perm(["Read", ""]));
+		assertThrows(() => echo_perm({ Read: true }));
+
+		// 4. 64-bit bitmask without 0 enumerator
+		assertEq(echo_big64(""), "");
+		assertEq(echo_big64([]), "");
+		assertEq(echo_big64("Low | Top63"), "Low|Top63");
+		assertEq(echo_big64(["Top63", "Low"]), "Low|Top63");
+		assertThrows(() => echo_big64("None"));
+		assertThrows(() => echo_big64(1));
+
+		// 5. Explicit traits: is_flags, custom min/max, is_string=false opt-out
+		assertEq(echo_raw_flags("RawB | RawA"), "RawA|RawB");
+		assertEq(echo_raw_flags(["RawA", "RawB"]), "RawA|RawB");
+		assertEq(echo_sparse("CodeA"), "CodeA");
+		assertEq(echo_sparse("CodeB"), "CodeB");
+		assertThrows(() => echo_sparse(1000));
+		assertEq(echo_int_enum(10), 10);
+		assertEq(echo_int_enum(20), 20);
+		assertThrows(() => echo_int_enum("First"));
+
+		// 6. Maps, vectors, tuples with enum keys & values
+		const m = sum_color_map({ Red: 1, Blue: 5 });
+		assertEq(m.Red, 2);
+		assertEq(m.Blue, 6);
+		assertThrows(() => sum_color_map({ Red: 1, InvalidColor: 2 }));
+		assertThrows(() => sum_color_map({ 0: 1 }));
+
+		const pm = echo_perm_map({ "Write | Read": "rw", Admin: "adm" });
+		assertEq(pm["Read|Write"], "rw");
+		assertEq(pm["Admin"], "adm");
+		assertThrows(() => echo_perm_map({ "Read|Bad": "x" }));
+
+		const cv = echo_color_vec(["Red", "Green", "Blue"]);
+		assertEq(cv.length, 3);
+		assertEq(cv[0], "Red");
+		assertEq(cv[1], "Green");
+		assertEq(cv[2], "Blue");
+		assertThrows(() => echo_color_vec(["Red", "Bad"]));
+		assertThrows(() => echo_color_vec(["Red", 1]));
+
+		const pv = echo_perm_vec(["Read | Write", ["Exec", "Admin"]]);
+		assertEq(pv.length, 2);
+		assertEq(pv[0], "Read|Write");
+		assertEq(pv[1], "Exec|Admin");
+		assertThrows(() => echo_perm_vec(["Read", "Bad"]));
+
+		const tup = echo_enum_tuple(["Green", ["Read", "Exec"]]);
+		assertEq(tup[0], "Green");
+		assertEq(tup[1], "Read|Exec");
+		assertThrows(() => echo_enum_tuple(["Bad", "Read"]));
+		assertThrows(() => echo_enum_tuple(["Green", "Bad"]));
+
+		// 7. Object properties & proxy_view_t with enum keys & values
+		assertEq(enum_holder.color, "Red");
+		enum_holder.color = "Blue";
+		assertEq(enum_holder.color, "Blue");
+		assertThrows(() => { enum_holder.color = "Bad"; });
+		assertThrows(() => { enum_holder.color = 0; });
+		assertEq(enum_holder.color, "Blue");
+
+		enum_holder.perm = ["Read", "HighBit"];
+		assertEq(enum_holder.perm, "Read|HighBit");
+		enum_holder.perm = "Exec | Write";
+		assertEq(enum_holder.perm, "Write|Exec");
+		assertThrows(() => { enum_holder.perm = "Write|Bad"; });
+		assertEq(enum_holder.perm, "Write|Exec");
+
+		// Map proxy with enum key
+		assertEq(enum_holder.color_scores.Red, 10);
+		assertEq(enum_holder.color_scores.Green, undefined);
+		assertEq(enum_holder.color_scores.InvalidKey, undefined);
+		enum_holder.color_scores.Green = 25;
+		assertEq(enum_holder.color_scores.Green, 25);
+		assertEq(Object.keys(enum_holder.color_scores).join(","), "Red,Green");
+		assertThrows(() => { enum_holder.color_scores.InvalidKey = 5; });
+		assertThrows(() => { enum_holder.color_scores[0] = 5; });
+
+		// Map proxy with bitmask enum key
+		assertEq(enum_holder.perm_scores["Read|Write"], 77);
+		assertEq(enum_holder.perm_scores[" Write | Read "], 77);
+		enum_holder.perm_scores["Admin | Exec"] = 99;
+		assertEq(enum_holder.perm_scores["Exec|Admin"], 99);
+		assertThrows(() => { enum_holder.perm_scores["Read|Bad"] = 1; });
+
+		// Whole-container property assignment validates enum keys/values
+		enum_holder.color_scores = { Blue: 88 };
+		assertEq(enum_holder.color_scores.Blue, 88);
+		assertEq(enum_holder.color_scores.Red, undefined);
+		assertThrows(() => { enum_holder.color_scores = { Bad: 1 }; });
+		assertEq(enum_holder.color_scores.Blue, 88);
+
+		// Sequence proxy with enum elements
+		assertEq(enum_holder.palette[0], "Red");
+		assertEq(enum_holder.palette[1], "Blue");
+		enum_holder.palette[1] = "Green";
+		assertEq(enum_holder.palette[1], "Green");
+		assertThrows(() => { enum_holder.palette[1] = "Bad"; });
+		enum_holder.palette.push_back("Blue");
+		assertEq(enum_holder.palette.length, 3);
+		assertEq(enum_holder.palette[2], "Blue");
+		assertThrows(() => { enum_holder.palette.push_back("Bad"); });
+	)js");
+	if (!res) {
+		fprintf(stderr, "quickjs test_enum_binding error: %s\n", res.message.c_str());
+		IRIS_ASSERT(false);
+	}
+
+	js.set_global("enum_holder", nullptr);
+	js.deref(std::move(obj));
+	js.deref(std::move(holder));
+	js.deref(std::move(holder_type));
+	printf("[PASS] test_enum_binding\n");
+}
+
 int main(void) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	{
@@ -1129,6 +1449,7 @@ int main(void) {
 			test_gc_cycles_and_shared_objects(js);
 			test_proxy_views(js);
 			test_encode_decode_and_cross_vm(js);
+			test_enum_binding(js);
 		}
 		JS_FreeContext(ctx);
 		JS_FreeRuntime(rt);

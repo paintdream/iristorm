@@ -46,6 +46,17 @@ SOFTWARE.
 #include <functional>
 #include <thread>
 
+#if (defined(__cplusplus) && __cplusplus >= 201703L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
+#include <string_view>
+#include <string>
+#include <optional>
+#include <limits>
+#include <type_traits>
+#define IRIS_HAS_ENUM_REFLECTION 1
+#else
+#define IRIS_HAS_ENUM_REFLECTION 0
+#endif
+
 #ifndef IRIS_DEFAULT_BLOCK_SIZE
 #define IRIS_DEFAULT_BLOCK_SIZE (1024)
 #endif
@@ -3698,4 +3709,499 @@ namespace iris {
 			}
 		}
 	};
+
+#if IRIS_HAS_ENUM_REFLECTION
+	// Compile-time enum reflection (C++17+, header-only, zero external dependencies).
+	// Specialize iris_enum_traits_t<MyEnum> to customize:
+	//   - static constexpr bool is_string = false;   // opt out of string binding (bind as integer)
+	//   - static constexpr bool is_flags = true;     // force bitmask mode (auto-detected if E|E -> E)
+	//   - static constexpr auto min = ...;           // custom linear scan lower bound
+	//   - static constexpr auto max = ...;           // custom linear scan upper bound
+	template <typename enum_t, typename = void>
+	struct iris_enum_traits_t {};
+
+	template <typename enum_t>
+	struct iris_enum_entry_t {
+		enum_t value;
+		std::string_view name;
+	};
+
+	namespace detail {
+		template <typename enum_t, typename = void>
+		struct iris_has_enum_is_string : std::false_type {};
+		template <typename enum_t>
+		struct iris_has_enum_is_string<enum_t, std::void_t<decltype(iris_enum_traits_t<enum_t>::is_string)>> : std::true_type {};
+
+		template <typename enum_t, typename = void>
+		struct iris_has_enum_is_flags : std::false_type {};
+		template <typename enum_t>
+		struct iris_has_enum_is_flags<enum_t, std::void_t<decltype(iris_enum_traits_t<enum_t>::is_flags)>> : std::true_type {};
+
+		template <typename enum_t, typename = void>
+		struct iris_has_enum_min : std::false_type {};
+		template <typename enum_t>
+		struct iris_has_enum_min<enum_t, std::void_t<decltype(iris_enum_traits_t<enum_t>::min)>> : std::true_type {};
+
+		template <typename enum_t, typename = void>
+		struct iris_has_enum_max : std::false_type {};
+		template <typename enum_t>
+		struct iris_has_enum_max<enum_t, std::void_t<decltype(iris_enum_traits_t<enum_t>::max)>> : std::true_type {};
+
+		template <typename enum_t, typename = void>
+		struct iris_is_enum_flags_auto : std::false_type {};
+		template <typename enum_t>
+		struct iris_is_enum_flags_auto<enum_t, std::enable_if_t<
+			std::is_enum_v<enum_t> &&
+			std::is_same_v<decltype(std::declval<enum_t>() | std::declval<enum_t>()), enum_t>
+		>> : std::true_type {};
+
+		constexpr bool enum_is_ident_start(char c) noexcept {
+			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+		}
+
+		constexpr bool enum_is_ident_char(char c) noexcept {
+			return enum_is_ident_start(c) || (c >= '0' && c <= '9');
+		}
+
+		constexpr std::string_view enum_extract_ident(std::string_view raw) noexcept {
+			while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+				raw.remove_suffix(1);
+			}
+			if (raw.empty()) {
+				return {};
+			}
+
+			size_t pos = raw.size();
+			while (pos > 0 && enum_is_ident_char(raw[pos - 1])) {
+				--pos;
+			}
+
+			std::string_view ident = raw.substr(pos);
+			if (ident.empty() || !enum_is_ident_start(ident.front())) {
+				return {};
+			}
+
+			// Valid enumerator tokens are either unqualified (`Foo`) or scope-qualified (`...::Foo`).
+			if (pos == 0) {
+				return ident;
+			}
+			if (pos >= 2 && raw[pos - 1] == ':' && raw[pos - 2] == ':') {
+				return ident;
+			}
+			return {};
+		}
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#if defined(__has_warning)
+#if __has_warning("-Wenum-constexpr-conversion")
+#pragma clang diagnostic ignored "-Wenum-constexpr-conversion"
+#endif
+#endif
+#endif
+		template <auto V>
+		constexpr std::string_view enum_value_name_probe() noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+			constexpr std::string_view sig = __FUNCSIG__;
+			constexpr std::string_view prefix = "enum_value_name_probe<";
+			const size_t start = sig.find(prefix);
+			if (start == std::string_view::npos) {
+				return {};
+			}
+			const size_t val_start = start + prefix.size();
+			const size_t paren = sig.rfind('(');
+			if (paren == std::string_view::npos || paren <= val_start) {
+				return {};
+			}
+			const size_t val_end = sig.rfind('>', paren);
+			if (val_end == std::string_view::npos || val_end <= val_start) {
+				return {};
+			}
+			return enum_extract_ident(sig.substr(val_start, val_end - val_start));
+#elif defined(__GNUC__) || defined(__clang__)
+			constexpr std::string_view sig = __PRETTY_FUNCTION__;
+			const size_t bracket = sig.find('[');
+			if (bracket == std::string_view::npos) {
+				return {};
+			}
+			constexpr std::string_view marker = "V = ";
+			const size_t mark = sig.find(marker, bracket);
+			if (mark == std::string_view::npos) {
+				return {};
+			}
+			const size_t val_start = mark + marker.size();
+			size_t val_end = sig.find(';', val_start);
+			const size_t close = sig.find(']', val_start);
+			if (val_end == std::string_view::npos || (close != std::string_view::npos && close < val_end)) {
+				val_end = close;
+			}
+			if (val_end == std::string_view::npos || val_end <= val_start) {
+				return {};
+			}
+			return enum_extract_ident(sig.substr(val_start, val_end - val_start));
+#else
+			return {};
+#endif
+		}
+
+		template <typename enum_t, typename std::underlying_type_t<enum_t> raw_val>
+		constexpr std::string_view enum_value_name_at() noexcept {
+			return enum_value_name_probe<static_cast<enum_t>(raw_val)>();
+		}
+
+		template <typename enum_t>
+		constexpr bool enum_is_string_impl() noexcept {
+			if constexpr (!std::is_enum_v<enum_t>) {
+				return false;
+			} else if constexpr (iris_has_enum_is_string<enum_t>::value) {
+				return iris_enum_traits_t<enum_t>::is_string;
+			} else {
+				return true;
+			}
+		}
+
+		template <typename enum_t>
+		constexpr bool enum_is_flags_impl() noexcept {
+			if constexpr (!std::is_enum_v<enum_t>) {
+				return false;
+			} else if constexpr (iris_has_enum_is_flags<enum_t>::value) {
+				return iris_enum_traits_t<enum_t>::is_flags;
+			} else {
+				return iris_is_enum_flags_auto<enum_t>::value;
+			}
+		}
+
+		template <typename underlying_t, typename bound_t>
+		constexpr underlying_t clamp_enum_bound(bound_t b) noexcept {
+			using lim = std::numeric_limits<underlying_t>;
+			if constexpr (std::is_signed_v<underlying_t>) {
+				if constexpr (std::is_signed_v<bound_t>) {
+					if (b < static_cast<intmax_t>(lim::min())) {
+						return lim::min();
+					}
+					if (b > static_cast<intmax_t>(lim::max())) {
+						return lim::max();
+					}
+					return static_cast<underlying_t>(b);
+				} else {
+					if (static_cast<uintmax_t>(b) > static_cast<uintmax_t>(lim::max())) {
+						return lim::max();
+					}
+					return static_cast<underlying_t>(b);
+				}
+			} else {
+				if constexpr (std::is_signed_v<bound_t>) {
+					if (b <= 0) {
+						return static_cast<underlying_t>(0);
+					}
+					if (static_cast<uintmax_t>(b) > static_cast<uintmax_t>(lim::max())) {
+						return lim::max();
+					}
+					return static_cast<underlying_t>(b);
+				} else {
+					if (static_cast<uintmax_t>(b) > static_cast<uintmax_t>(lim::max())) {
+						return lim::max();
+					}
+					return static_cast<underlying_t>(b);
+				}
+			}
+		}
+
+		template <typename enum_t>
+		constexpr auto enum_scan_min() noexcept {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			if constexpr (iris_has_enum_min<enum_t>::value) {
+				return clamp_enum_bound<underlying_t>(iris_enum_traits_t<enum_t>::min);
+			} else if constexpr (enum_is_flags_impl<enum_t>()) {
+				return static_cast<underlying_t>(0);
+			} else if constexpr (std::is_signed_v<underlying_t>) {
+				return clamp_enum_bound<underlying_t>(static_cast<int64_t>(-128));
+			} else {
+				return static_cast<underlying_t>(0);
+			}
+		}
+
+		template <typename enum_t>
+		constexpr auto enum_scan_max() noexcept {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			if constexpr (iris_has_enum_max<enum_t>::value) {
+				return clamp_enum_bound<underlying_t>(iris_enum_traits_t<enum_t>::max);
+			} else if constexpr (enum_is_flags_impl<enum_t>()) {
+				return clamp_enum_bound<underlying_t>(static_cast<int64_t>(63));
+			} else if constexpr (std::is_signed_v<underlying_t>) {
+				return clamp_enum_bound<underlying_t>(static_cast<int64_t>(128));
+			} else {
+				return clamp_enum_bound<underlying_t>(static_cast<int64_t>(255));
+			}
+		}
+
+		template <typename enum_t, typename std::underlying_type_t<enum_t> min_val, size_t... I>
+		constexpr auto enum_probe_linear(std::index_sequence<I...>) noexcept {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			using unsigned_t = std::make_unsigned_t<underlying_t>;
+			return std::array<iris_enum_entry_t<enum_t>, sizeof...(I)>{
+				iris_enum_entry_t<enum_t>{
+					static_cast<enum_t>(static_cast<underlying_t>(static_cast<unsigned_t>(min_val) + static_cast<unsigned_t>(I))),
+					enum_value_name_at<enum_t, static_cast<underlying_t>(static_cast<unsigned_t>(min_val) + static_cast<unsigned_t>(I))>()
+				}...
+			};
+		}
+
+		template <typename enum_t, size_t... B>
+		constexpr auto enum_probe_bits(std::index_sequence<B...>) noexcept {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			using unsigned_t = std::make_unsigned_t<underlying_t>;
+			return std::array<iris_enum_entry_t<enum_t>, 1 + sizeof...(B)>{
+				iris_enum_entry_t<enum_t>{
+					static_cast<enum_t>(static_cast<underlying_t>(0)),
+					enum_value_name_at<enum_t, static_cast<underlying_t>(0)>()
+				},
+				iris_enum_entry_t<enum_t>{
+					static_cast<enum_t>(static_cast<underlying_t>(static_cast<unsigned_t>(1) << B)),
+					enum_value_name_at<enum_t, static_cast<underlying_t>(static_cast<unsigned_t>(1) << B)>()
+				}...
+			};
+		}
+
+		template <typename enum_t>
+		struct iris_enum_table_t {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			using unsigned_t = std::make_unsigned_t<underlying_t>;
+			using entry_t = iris_enum_entry_t<enum_t>;
+
+			static constexpr bool is_flags = enum_is_flags_impl<enum_t>();
+			static constexpr underlying_t min_val = enum_scan_min<enum_t>();
+			static constexpr underlying_t max_val = enum_scan_max<enum_t>();
+			static constexpr size_t linear_count = (max_val >= min_val)
+				? (static_cast<size_t>(static_cast<unsigned_t>(max_val) - static_cast<unsigned_t>(min_val)) + 1u)
+				: 0u;
+			static constexpr size_t bit_count = is_flags ? static_cast<size_t>(std::numeric_limits<underlying_t>::digits) : 0u;
+
+			static constexpr auto make_raw_linear() noexcept {
+				return enum_probe_linear<enum_t, min_val>(std::make_index_sequence<linear_count>{});
+			}
+
+			static constexpr auto make_raw_bits() noexcept {
+				return enum_probe_bits<enum_t>(std::make_index_sequence<bit_count>{});
+			}
+
+			static constexpr size_t count_valid() noexcept {
+				size_t count = 0;
+				if constexpr (is_flags) {
+					constexpr auto bits = make_raw_bits();
+					for (size_t i = 0; i < bits.size(); ++i) {
+						if (!bits[i].name.empty()) {
+							++count;
+						}
+					}
+					constexpr auto lin = make_raw_linear();
+					for (size_t i = 0; i < lin.size(); ++i) {
+						if (!lin[i].name.empty()) {
+							bool dup = false;
+							for (size_t j = 0; j < bits.size(); ++j) {
+								if (!bits[j].name.empty() && bits[j].value == lin[i].value) {
+									dup = true;
+									break;
+								}
+							}
+							if (!dup) {
+								++count;
+							}
+						}
+					}
+				} else {
+					constexpr auto lin = make_raw_linear();
+					for (size_t i = 0; i < lin.size(); ++i) {
+						if (!lin[i].name.empty()) {
+							++count;
+						}
+					}
+				}
+				return count;
+			}
+
+			static constexpr size_t valid_count = count_valid();
+
+			static constexpr std::array<entry_t, valid_count> make_entries() noexcept {
+				std::array<entry_t, valid_count> out{};
+				size_t idx = 0;
+				if constexpr (is_flags) {
+					constexpr auto bits = make_raw_bits();
+					for (size_t i = 0; i < bits.size(); ++i) {
+						if (!bits[i].name.empty()) {
+							out[idx++] = bits[i];
+						}
+					}
+					constexpr auto lin = make_raw_linear();
+					for (size_t i = 0; i < lin.size(); ++i) {
+						if (!lin[i].name.empty()) {
+							bool dup = false;
+							for (size_t j = 0; j < idx; ++j) {
+								if (out[j].value == lin[i].value) {
+									dup = true;
+									break;
+								}
+							}
+							if (!dup) {
+								out[idx++] = lin[i];
+							}
+						}
+					}
+				} else {
+					constexpr auto lin = make_raw_linear();
+					for (size_t i = 0; i < lin.size(); ++i) {
+						if (!lin[i].name.empty()) {
+							out[idx++] = lin[i];
+						}
+					}
+				}
+				return out;
+			}
+
+			static constexpr std::array<entry_t, valid_count> entries = make_entries();
+		};
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+		constexpr std::string_view enum_trim_spaces(std::string_view sv) noexcept {
+			while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+				sv.remove_prefix(1);
+			}
+			while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+				sv.remove_suffix(1);
+			}
+			return sv;
+		}
+	}
+
+	template <typename enum_t>
+	inline constexpr bool iris_is_string_enum_v = detail::enum_is_string_impl<std::remove_cv_t<std::remove_reference_t<enum_t>>>();
+
+	template <typename enum_t>
+	inline constexpr bool iris_is_flags_enum_v = detail::enum_is_flags_impl<std::remove_cv_t<std::remove_reference_t<enum_t>>>();
+
+	template <typename enum_t>
+	constexpr const auto& iris_enum_entries() noexcept {
+		static_assert(std::is_enum_v<enum_t>, "iris_enum_entries requires an enum type.");
+		return detail::iris_enum_table_t<enum_t>::entries;
+	}
+
+	template <typename enum_t>
+	constexpr std::string_view iris_enum_name(enum_t value) noexcept {
+		static_assert(std::is_enum_v<enum_t>, "iris_enum_name requires an enum type.");
+		const auto& entries = detail::iris_enum_table_t<enum_t>::entries;
+		for (size_t i = 0; i < entries.size(); ++i) {
+			if (entries[i].value == value) {
+				return entries[i].name;
+			}
+		}
+		return {};
+	}
+
+	template <typename enum_t>
+	inline std::optional<std::string> iris_enum_to_string(enum_t value) {
+		static_assert(std::is_enum_v<enum_t>, "iris_enum_to_string requires an enum type.");
+		if constexpr (!iris_is_flags_enum_v<enum_t>) {
+			std::string_view name = iris_enum_name(value);
+			if (name.empty()) {
+				return std::nullopt;
+			}
+			return std::string(name);
+		} else {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			using unsigned_t = std::make_unsigned_t<underlying_t>;
+			const auto& entries = detail::iris_enum_table_t<enum_t>::entries;
+			unsigned_t remaining = static_cast<unsigned_t>(static_cast<underlying_t>(value));
+			if (remaining == 0) {
+				std::string_view zero_name = iris_enum_name(value);
+				return std::string(zero_name);
+			}
+
+			std::string out;
+			// First decompose into named single-bit flags in ascending bit order.
+			for (size_t i = 0; i < entries.size(); ++i) {
+				unsigned_t bit = static_cast<unsigned_t>(static_cast<underlying_t>(entries[i].value));
+				if (bit != 0 && (bit & (bit - 1)) == 0 && (remaining & bit) == bit) {
+					if (!out.empty()) {
+						out.push_back('|');
+					}
+					out.append(entries[i].name.data(), entries[i].name.size());
+					remaining &= ~bit;
+				}
+			}
+
+			// Fallback for any remaining bits covered by named composite masks.
+			if (remaining != 0) {
+				for (size_t i = 0; i < entries.size(); ++i) {
+					unsigned_t mask = static_cast<unsigned_t>(static_cast<underlying_t>(entries[i].value));
+					if (mask != 0 && (mask & (mask - 1)) != 0 && (remaining & mask) == mask) {
+						if (!out.empty()) {
+							out.push_back('|');
+						}
+						out.append(entries[i].name.data(), entries[i].name.size());
+						remaining &= ~mask;
+					}
+				}
+			}
+
+			if (remaining != 0) {
+				return std::nullopt;
+			}
+			return out;
+		}
+	}
+
+	template <typename enum_t>
+	constexpr std::optional<enum_t> iris_enum_from_string(std::string_view str, bool allow_empty_flags = true) noexcept {
+		static_assert(std::is_enum_v<enum_t>, "iris_enum_from_string requires an enum type.");
+		const auto& entries = detail::iris_enum_table_t<enum_t>::entries;
+		if constexpr (!iris_is_flags_enum_v<enum_t>) {
+			for (size_t i = 0; i < entries.size(); ++i) {
+				if (entries[i].name == str) {
+					return entries[i].value;
+				}
+			}
+			return std::nullopt;
+		} else {
+			using underlying_t = std::underlying_type_t<enum_t>;
+			using unsigned_t = std::make_unsigned_t<underlying_t>;
+			if (str.empty()) {
+				if (allow_empty_flags) {
+					return static_cast<enum_t>(static_cast<underlying_t>(0));
+				}
+				return std::nullopt;
+			}
+
+			unsigned_t acc = 0;
+			size_t pos = 0;
+			while (true) {
+				const size_t sep = str.find('|', pos);
+				std::string_view seg = (sep == std::string_view::npos) ? str.substr(pos) : str.substr(pos, sep - pos);
+				std::string_view tok = detail::enum_trim_spaces(seg);
+				if (tok.empty()) {
+					return std::nullopt;
+				}
+
+				bool matched = false;
+				for (size_t i = 0; i < entries.size(); ++i) {
+					if (entries[i].name == tok) {
+						acc |= static_cast<unsigned_t>(static_cast<underlying_t>(entries[i].value));
+						matched = true;
+						break;
+					}
+				}
+				if (!matched) {
+					return std::nullopt;
+				}
+
+				if (sep == std::string_view::npos) {
+					break;
+				}
+				pos = sep + 1;
+			}
+			return static_cast<enum_t>(static_cast<underlying_t>(acc));
+		}
+	}
+#endif
 }
