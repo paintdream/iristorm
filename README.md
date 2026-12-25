@@ -8,6 +8,7 @@ Iristorm is an extensible asynchronous **header-only** framework written in pure
 - **M:N Warp-based Task Scheduler** — a flexible task scheduling system inspired by [Boost.Asio](https://www.boost.org/) strands, mapping N logical warps to M worker threads with automatic mutual exclusion.
 - **C++20 Coroutine Integration** — first-class `co_await` support for warp switching, task awaiting, barriers, events, and resource quotas.
 - **Lua Binding System** — a reflection-based C++17 binding layer for exposing C++ types, methods, properties, and coroutines to Lua with minimal boilerplate.
+- **QuickJS-ng Binding System** — a non-intrusive C++17 binding layer (`iris_quickjs.h`) exposing C++ types, properties, container proxy views, shared objects, cross-VM transfer, and C++20 coroutines (as native JS `Promise`s) to QuickJS-ng.
 - **DAG-based Task Dispatcher** — a task graph for dispatching tasks with partial-order dependencies.
 - **Formally Verified Core** — TLA+/TLC state-machine & liveness models (`verify/tla/`) and GenMC C++11 RC11/ARMv8 weak-memory model-checking harnesses (`verify/genmc/`) covering all core headers in CI.
 
@@ -38,6 +39,12 @@ Iristorm is an extensible asynchronous **header-only** framework written in pure
   - [Warp Scheduling from Lua Coroutines](#warp-scheduling-from-lua-coroutines)
   - [Resource Quotas from Lua](#resource-quotas-from-lua)
 - [Hosted Objects: Manager/Unit Lifetime](#hosted-objects-managerunit-lifetime)
+- [QuickJS-ng Binding](#quickjs-ng-binding)
+  - [Non-Intrusive Design & Basics](#non-intrusive-design--basics)
+  - [Registering a Type](#registering-a-type-1)
+  - [Custom Type Conversion](#custom-type-conversion-1)
+  - [References, GC & Object Ownership](#references-gc--object-ownership)
+  - [QuickJS Promise & C++20 Coroutine Integration](#quickjs-promise--c20-coroutine-integration)
 - [Tutorials](#tutorials)
 - [Files](#files)
 
@@ -47,7 +54,7 @@ Iristorm is header-only. The only thing you need to do is to include the corresp
 
 Most Iristorm classes work with C++11-compatible compilers, except for some optional features:
 
-* Lua Binding support requires the C++17 if-constexpr feature. (Visual Studio 2017+, GCC 7+, Clang 3.9+)
+* Lua Binding and QuickJS-ng Binding support require the C++17 `if constexpr` feature. (Visual Studio 2017+, GCC 7+, Clang 3.9+)
 * Coroutine support for the thread pool scheduler requires the C++20 standard coroutine feature. (Visual Studio 2019+, GCC 11+, Clang 14+)
 
 All examples can be built by [CMake build system](https://cmake.org/), see CMakeLists.txt for more details.
@@ -1268,6 +1275,169 @@ Full writeup: [docs/05-framework-patterns.md](tutorial/lua_co_await/docs/05-fram
 pattern 7. Runnable demo: `co_await:tutorial_manager():run()` (module
 [tutorial_manager](tutorial/lua_co_await/src/tutorial_manager.cpp)).
 
+## QuickJS-ng Binding
+
+Iristorm also provides a **non-intrusive JavaScript binding** for [QuickJS-ng](https://github.com/quickjs-ng/quickjs) in [iris_quickjs.h](src/iris_quickjs.h), following the same reflection-based design as [iris_lua.h](src/iris_lua.h) while staying idiomatic to JavaScript (classes/prototypes, native getter/setter descriptors, ES `Proxy`-like exotic container views, and native `Promise` / `async` / `await` integration). Requires C++17 (and C++20 for coroutine bridging).
+
+See [iris_quickjs_demo.cpp](test/iris_quickjs_demo.cpp) for complete runnable examples covering all features below.
+
+### Non-Intrusive Design & Basics
+
+Just like `iris_lua_t(lua_State*)`, `iris_quickjs_t` owns **zero external state** — it is a lightweight wrapper holding only `JSContext*` and never claims `JS_SetContextOpaque` or `JS_SetRuntimeOpaque`. You can wrap any existing `JSContext*` on demand:
+
+```C++
+JSRuntime* rt = JS_NewRuntime();
+JSContext* ctx = JS_NewContext(rt);
+{
+	iris::iris_quickjs_t js(ctx);
+
+	// Register a C++ function and call from JS
+	js.set_global("add", [](int a, int b) { return a + b; });
+	auto sum = js.eval<int>("add(19, 23)"); // sum.value() == 42
+
+	// Call a JS function from C++
+	auto fn = js.eval<iris::iris_quickjs_t::ref_t>("(x, y) => x * y").value();
+	auto prod = js.call<int>(fn, 6, 7);     // prod.value() == 42
+	js.deref(std::move(fn));
+}
+JS_FreeContext(ctx);
+JS_FreeRuntime(rt);
+```
+
+Because QuickJS checks the native C stack pointer against `rt->stack_top`, `iris_quickjs_t` automatically refreshes `JS_UpdateStackTop` on outermost C++ → JS entries using a lightweight TLS guard, so an M:N warp migrating across OS worker threads will not trigger false stack-overflow errors.
+
+### Registering a Type
+
+Define `js_name` and `js_registar` on your C++ class (parallel to Lua's `lua_typename` / `lua_registar`):
+
+```C++
+struct qjs_example_t : qjs_base_t {
+	int value = 10;
+	std::string prop_value = "hello";
+	std::vector<int> numbers = { 1, 2, 3 };
+
+	static constexpr const char* js_name(std::nullptr_t) noexcept {
+		return "QjsExample";
+	}
+
+	static void js_registar(iris::iris_quickjs_t js, std::nullptr_t) {
+		// Constructor: callable as `new QjsExample(v)` and `QjsExample.create(v)`
+		js.set_current_new<&iris::iris_quickjs_t::place_new_object<qjs_example_t, int>>("create");
+
+		// Member variable (native JS getter/setter property)
+		js.set_current<&qjs_example_t::value>("value");
+
+		// Computed property (getter/setter methods or lambdas)
+		js.set_current_prop<&qjs_example_t::get_prop, &qjs_example_t::set_prop>("prop");
+		js.set_current_prop("doubled",
+			[](const qjs_example_t& self) { return self.value * 2; },
+			[](qjs_example_t& self, int v) { self.value = v / 2; });
+
+		// In-place container proxy view (zero-copy access to std::vector / std::map / queue / heap)
+		js.set_current_proxy<&qjs_example_t::numbers>("numbers");
+
+		// Member function & overloaded methods
+		js.set_current<&qjs_example_t::accum>("accum");
+		js.set_current_overload<iris::iris_overload_cast<int>(&qjs_example_t::overloaded)>("overloaded");
+		js.set_current_overload<iris::iris_overload_cast<int, int>(&qjs_example_t::overloaded)>("overloaded");
+
+		// Static function / lambda on the constructor
+		js.set_current("static_lambda", [](int x) { return x * 3; });
+	}
+
+	// Optional lifecycle & method-guard hooks:
+	// js_initialize(js, obj, p), js_finalize(rt, obj, p),
+	// js_method_begin(js, p, is_coro), js_method_end(js, p, is_coro)
+	int accum(int d) noexcept { return value += d; }
+	const std::string& get_prop() const noexcept { return prop_value; }
+	void set_prop(std::string s) { prop_value = std::move(s); }
+	int overloaded() noexcept { return 1; }
+	int overloaded(int x) noexcept { return x + 1; }
+};
+```
+
+Register with optional base-class inheritance (`cast_type` / `make_registry_type<Derived>(base_type)`):
+
+```C++
+auto base_type = js.make_type<qjs_base_t>();
+auto ex_type = js.make_registry_type<qjs_example_t>(std::move(base_type));
+js.set_global("QjsExample", std::move(ex_type));
+```
+
+From JavaScript:
+
+```javascript
+const ex = new QjsExample(10);
+ex.value += 5;            // 15
+ex.prop = "world";
+ex.numbers[0] = 99;       // mutates C++ std::vector<int> in place
+ex.accum(3);              // 18
+ex.base_func();           // inherited via prototype chain
+QjsExample.static_lambda(4); // 12
+```
+
+### Custom Type Conversion
+
+Specialize `iris::iris_quickjs_traits_t<T>` with `js_from_cpp` and `js_to_cpp`:
+
+```C++
+struct vec3_t { float x, y, z; };
+
+template <>
+struct iris::iris_quickjs_traits_t<vec3_t> : std::true_type {
+	using type = iris::iris_quickjs_traits_t<vec3_t>;
+
+	static JSValue js_from_cpp(iris::iris_quickjs_t js, vec3_t&& v) {
+		JSContext* ctx = js.get_context();
+		JSValue arr = JS_NewArray(ctx);
+		JS_SetPropertyUint32(ctx, arr, 0, JS_NewFloat64(ctx, v.x));
+		JS_SetPropertyUint32(ctx, arr, 1, JS_NewFloat64(ctx, v.y));
+		JS_SetPropertyUint32(ctx, arr, 2, JS_NewFloat64(ctx, v.z));
+		return arr;
+	}
+
+	static vec3_t js_to_cpp(iris::iris_quickjs_t js, JSValueConst val) {
+		JSContext* ctx = js.get_context();
+		double x = 0, y = 0, z = 0;
+		JSValue vx = JS_GetPropertyUint32(ctx, val, 0);
+		JSValue vy = JS_GetPropertyUint32(ctx, val, 1);
+		JSValue vz = JS_GetPropertyUint32(ctx, val, 2);
+		JS_ToFloat64(ctx, &x, vx); JS_ToFloat64(ctx, &y, vy); JS_ToFloat64(ctx, &z, vz);
+		JS_FreeValue(ctx, vx); JS_FreeValue(ctx, vy); JS_FreeValue(ctx, vz);
+		return { static_cast<float>(x), static_cast<float>(y), static_cast<float>(z) };
+	}
+};
+```
+
+Compound STL types (`std::vector`, `std::map`, `std::unordered_map`, `std::pair`, `std::tuple`, `std::optional`, `std::string_view`, `std::string`, raw byte views) are converted automatically.
+
+### References, GC & Object Ownership
+
+- **Reference counting + cycle GC**: QuickJS uses deterministic reference counting backed by a mark-sweep cycle collector. `iris_quickjs_t::ref_t` holds an owned `JSValue` directly (no registry table indirection), and **must be released before `JS_FreeContext` / `JS_FreeRuntime`** via `js.deref(std::move(r))` or RAII `auto guard = js.ref_guard(r);` (debug assertions and `JS_ABORT_ON_LEAKS` catch leaks immediately).
+- **Ownership modes**: identical to `iris_lua_t` — **Placement** (`place_new_object` / `make_registry_object`), **View** (`make_object_view` / `make_registry_object_view`), **Shared** (`shared_object_t` + `shared_new_object`), and **Shared-Local** (`shared_local_object_t`, single cached JS wrapper per runtime).
+- **Cross-VM transfer & serialization**: `cross_transfer_variable<move>(target_js, val)` copies or moves values, registered objects, and cyclic graphs between independent `JSRuntime`s; `encode` / `decode` wrap QuickJS bytecode/object serialization.
+
+### QuickJS Promise & C++20 Coroutine Integration
+
+Unlike Lua's stackful coroutines (which suspend the Lua call stack directly via `lua_yieldk`), JavaScript `async`/`await` is **stackless** and driven by `Promise`s. In `iris_quickjs.h`, any C++ method or function returning `iris_coroutine_t<T>` automatically returns a native JS **`Promise`**:
+
+- When the C++ coroutine finishes on its original warp, the `Promise` is resolved (or rejected on `result_error_t`) and `execute_pending_jobs()` drains microtasks.
+- Because it returns a `Promise` instead of yielding the C stack, JS scripts can compose concurrent C++ coroutines naturally with `Promise.all([...])` and even kick off async operations from synchronous callbacks.
+- If the `JSContext` / `JSRuntime` is torn down while a C++ coroutine is still switching on another warp, an internal `vm_token_t` detects shutdown and safely discards the result without UAF or leaking `JSValue`s (verified by `verify/tla/iris_quickjs_coro.tla` and `verify/genmc/test_quickjs_promise.cpp`).
+
+```javascript
+(async () => {
+    const ex = new QjsExample(8);
+    // Run two C++20 warp-switching coroutines concurrently:
+    const [r1, r2] = await Promise.all([ex.coro_add(1, 2), ex.coro_add(3, 4)]);
+    try {
+        await ex.coro_fail("boom"); // C++ result_error_t rejects the Promise
+    } catch (e) {
+        console.log("caught:", e);
+    }
+})();
+```
+
 ## Tutorials
 
 - [tutorial/lua_co_await/](tutorial/lua_co_await/) — the fundamental tutorial:
@@ -1318,11 +1488,14 @@ pattern 7. Runnable demo: `co_await:tutorial_manager():run()` (module
 | [src/iris_dispatcher.h](src/iris_dispatcher.h) | Warp system, async worker, and DAG dispatcher |
 | [src/iris_coroutine.h](src/iris_coroutine.h) | C++20 coroutine support (awaitable, switch, barrier, event, quota) |
 | [src/iris_lua.h](src/iris_lua.h) | Lua binding system |
+| [src/iris_quickjs.h](src/iris_quickjs.h) | Non-intrusive QuickJS-ng binding system (types, properties, proxy views, shared objects, Promise/C++20 coroutines) |
+| [src/quickjs/](src/quickjs/) | Bundled QuickJS-ng core runtime sources |
 | [src/iris_system.h](src/iris_system.h) | System integration utilities |
 | [src/iris_tree.h](src/iris_tree.h) | Tree data structures |
 | [test/iris_dispatcher_demo.cpp](test/iris_dispatcher_demo.cpp) | Warp system and DAG dispatcher examples |
 | [test/iris_coroutine_demo.cpp](test/iris_coroutine_demo.cpp) | C++ coroutine examples + concurrency stress tests (barrier/quota/pipe races, watchdog-guarded) |
 | [test/iris_lua_demo.cpp](test/iris_lua_demo.cpp) | Lua binding examples: traits/bindings, cross-VM transfer, encode/decode, coroutines, proxy views (incl. queue/heap container faces), shared elements |
+| [test/iris_quickjs_demo.cpp](test/iris_quickjs_demo.cpp) | QuickJS-ng binding examples: non-intrusive basics, types/properties/overloads, GC cycles & shared objects, proxy views, cross-VM transfer, Promise/C++20 coroutines & early shutdown |
 | [tutorial/lua_co_await/](tutorial/lua_co_await/) | Full Lua + coroutine integration tutorial: 16 runnable modules + docs (see [Tutorials](#tutorials)) |
 | [tutorial/lua_co_await/docs/](tutorial/lua_co_await/docs/) | Tutorial docs: instructions, design principles, architecture, workflows, framework patterns |
 | [tutorial/lua_event_framework/](tutorial/lua_event_framework/) | Event-driven framework tutorial: receive events → forward to workers → poll results in a non-blocking Lua-side event loop (zero external dependencies, with docs) |
