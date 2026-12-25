@@ -2056,6 +2056,7 @@ namespace iris {
 		optional_result_t<std::string> encode(value_t&& value, int flags = JS_WRITE_OBJ_REFERENCE | JS_WRITE_OBJ_BYTECODE) {
 			auto guard = write_fence();
 			JSContext* ctx = context;
+			stack_top_guard_t st_guard(ctx);
 			JSValue val = make_js_variable(ctx, std::forward<value_t>(value));
 			if (JS_IsException(val)) {
 				return result_error_t(extract_exception(ctx));
@@ -2076,6 +2077,7 @@ namespace iris {
 		optional_result_t<return_t> decode(std::string_view bytes, int flags = JS_READ_OBJ_REFERENCE | JS_READ_OBJ_BYTECODE) {
 			auto guard = write_fence();
 			JSContext* ctx = context;
+			stack_top_guard_t st_guard(ctx);
 			JSValue val = JS_ReadObject(ctx, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), flags);
 			if (JS_IsException(val)) {
 				return result_error_t(extract_exception(ctx));
@@ -2101,6 +2103,8 @@ namespace iris {
 			auto guard = write_fence();
 			JSContext* src_ctx = context;
 			JSContext* dst_ctx = target.get_context();
+			stack_top_guard_t src_st(src_ctx);
+			stack_top_guard_t dst_st(dst_ctx);
 			JSValue src_val = make_js_variable(src_ctx, std::forward<value_t>(value));
 			if (JS_IsException(src_val)) {
 				extract_exception(src_ctx);
