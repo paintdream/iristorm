@@ -1147,6 +1147,27 @@ namespace iris {
 		}
 
 		// register a new type, taking registar from &type_t::lua_registar by default, and you could also specify your own registar.
+		static constexpr int meta_slot_type_hash = 1;
+		static constexpr int meta_slot_base_hash = 2;
+
+		static void ensure_index_proxy(lua_State* L) {
+			stack_guard_t guard(L);
+			lua_pushliteral(L, "__index");
+			lua_rawget(L, -2);
+			bool is_self_table = (lua_rawequal(L, -1, -2) != 0);
+			lua_pop(L, 1);
+			if (is_self_table) {
+				lua_pushliteral(L, "__index");
+				lua_pushliteral(L, "__get");
+				lua_rawget(L, -3);
+				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
+				lua_pushvalue(L, -3);
+				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
+				lua_pushcclosure(L, &iris_lua_t::index_proxy, 2);
+				lua_rawset(L, -3);
+			}
+		}
+
 		template <typename type_t>
 		reftype_t<type_t> make_type() {
 			IRIS_PROFILE_SCOPE(__FUNCTION__);
@@ -1154,14 +1175,19 @@ namespace iris {
 
 			lua_State* L = state;
 			stack_guard_t stack_guard(L);
-			lua_newtable(L);
+			lua_createtable(L, 2, 8);
 
 			make_uniform_meta_internal<type_t>(L);
 
 			// hash code is to check types when passing as a argument to C++
+			// store in both "__typeid" (compatibility/reflection) and array slot 1 (O(1) lua_rawgeti fast path)
+			void* type_hash = reinterpret_cast<void*>(get_hash<type_t>());
 			push_variable(L, "__typeid");
-			push_variable(L, reinterpret_cast<void*>(get_hash<type_t>()));
+			lua_pushlightuserdata(L, type_hash);
 			lua_rawset(L, -3);
+
+			lua_pushlightuserdata(L, type_hash);
+			lua_rawseti(L, -2, meta_slot_type_hash);
 
 			push_variable(L, "__eq");
 			push_variable(L, &equal_stub<type_t>);
@@ -1173,15 +1199,13 @@ namespace iris {
 
 			push_variable(L, "__get");
 			lua_newtable(L);
+			lua_rawset(L, -3); // __get
 
+			// default __index = metatable itself (zero C-closure hop for property-less types);
+			// upgraded lazily to index_proxy when a property getter is registered
 			push_variable(L, "__index");
 			lua_pushvalue(L, -2);
-			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
-			lua_pushvalue(L, -5);
-			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
-			lua_pushcclosure(L, &iris_lua_t::index_proxy, 2);
-			lua_rawset(L, -5); // __index
-			lua_rawset(L, -3); // __get
+			lua_rawset(L, -3); // __index
 
 			push_variable(L, "__set");
 			lua_newtable(L);
@@ -1273,13 +1297,28 @@ namespace iris {
 
 			push_variable(L, std::forward<meta_target_t>(target_meta));
 			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
-			lua_newtable(L);
-			lua_pushliteral(L, "__index");
 			push_variable(L, std::forward<meta_base_t>(base_meta));
 			IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
+
+			// cache direct base type hash in array slot 2 for O(1) single-level inheritance checks
+			lua_rawgeti(L, -1, meta_slot_type_hash);
+			if (lua_type(L, -1) != LUA_TLIGHTUSERDATA) {
+				lua_pop(L, 1);
+				lua_pushliteral(L, "__typeid");
+				lua_rawget(L, -2);
+			}
+			if (lua_type(L, -1) == LUA_TLIGHTUSERDATA) {
+				lua_rawseti(L, -3, meta_slot_base_hash);
+			} else {
+				lua_pop(L, 1);
+			}
+
+			lua_newtable(L);
+			lua_pushliteral(L, "__index");
+			lua_pushvalue(L, -3);
 			lua_rawset(L, -3);
-			lua_setmetatable(L, -2);
-			lua_pop(L, 1);
+			lua_setmetatable(L, -3);
+			lua_pop(L, 2);
 		}
 
 		template <typename type_t, typename = void>
@@ -1627,6 +1666,8 @@ namespace iris {
 				lua_rawset(L, -3);
 				lua_pop(L, 1);
 
+				ensure_index_proxy(L);
+
 				lua_pushliteral(L, "__set");
 				lua_rawget(L, -2);
 				IRIS_ASSERT(lua_type(L, -1) == LUA_TTABLE);
@@ -1677,6 +1718,8 @@ namespace iris {
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
 
+			ensure_index_proxy(L);
+
 			if constexpr (has_setter) {
 				lua_pushliteral(L, "__set");
 				lua_rawget(L, -2);
@@ -1712,6 +1755,8 @@ namespace iris {
 			lua_pushcclosure(L, &iris_lua_t::property_custom_get_proxy<getter, type_t, getter_type_t>, 0);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
+
+			ensure_index_proxy(L);
 
 			if constexpr (setter != nullptr) {
 				static_assert(std::is_member_function_pointer_v<decltype(setter)> || (std::is_pointer_v<decltype(setter)> && std::is_function_v<std::remove_pointer_t<decltype(setter)>>), "A property setter must be a member or free function pointer.");
@@ -2098,6 +2143,8 @@ namespace iris {
 			lua_pushcclosure(L, &iris_lua_t::property_functor_get_proxy<owner_t, getter_value_t>, 1);
 			lua_rawset(L, -3);
 			lua_pop(L, 1);
+
+			ensure_index_proxy(L);
 
 			if constexpr (sizeof...(setter_t) != 0) {
 				lua_pushliteral(L, "__set");
@@ -2618,49 +2665,82 @@ namespace iris {
 				return false;
 			}
 
-			void* object_hash = nullptr;
 			void* type_hash = reinterpret_cast<void*>(get_hash<remove_cvref_t<type_t>>());
 
-			while (true) {
-				lua_pushliteral(L, "__typeid");
-#if LUA_VERSION_NUM <= 502
-				lua_rawget(L, -2);
-				if (lua_type(L, -1) == LUA_TNIL) {
-#else
-				if (lua_rawget(L, -2) == LUA_TNIL) {
-#endif
-					lua_pop(L, 2);
-					return false;
-				}
+			// fast path 1: direct type hash in metatable array slot 1 (O(1) array load, zero string/hash)
+			lua_rawgeti(L, -1, meta_slot_type_hash);
+			void* object_hash = lua_touserdata(L, -1);
+			if (object_hash == type_hash) {
+				lua_pop(L, 2);
+				return true;
+			}
 
-				object_hash = lua_touserdata(L, -1);
-				if constexpr (!std::is_final_v<remove_cvref_t<type_t>>) {
-					if (object_hash != type_hash) {
-						lua_pop(L, 1);
-						if (lua_getmetatable(L, -1)) {
-							lua_pushliteral(L, "__index");
-							lua_rawget(L, -2);
-							lua_replace(L, -3);
-							lua_pop(L, 1);
-							if (!lua_istable(L, -1)) {
-								lua_pop(L, 1);
-								return false;
-							}
-						} else {
-							lua_pop(L, 1);
-							return false;
-						}
-					} else {
-						break;
-					}
-				} else {
-					break;
+			if constexpr (std::is_final_v<remove_cvref_t<type_t>>) {
+				lua_pop(L, 2);
+				return false;
+			}
+
+			lua_pop(L, 1);
+
+			// fast path 2: direct base type hash cached by cast_type in metatable array slot 2
+			if (object_hash != nullptr) {
+				lua_rawgeti(L, -1, meta_slot_base_hash);
+				void* base_hash = lua_touserdata(L, -1);
+				if (base_hash == type_hash) {
+					lua_pop(L, 2);
+					return true;
+				}
+				lua_pop(L, 1);
+				if (base_hash == nullptr) {
+					lua_pop(L, 1);
+					return false;
 				}
 			}
 
-			bool matched = (object_hash == type_hash);
-			lua_pop(L, 2);
-			return matched;
+			// slow path: multi-level inheritance (grandparent+) or custom metatable with only "__typeid"
+			while (true) {
+				if (object_hash == nullptr) {
+					lua_pushliteral(L, "__typeid");
+#if LUA_VERSION_NUM <= 502
+					lua_rawget(L, -2);
+					if (lua_type(L, -1) == LUA_TNIL) {
+#else
+					if (lua_rawget(L, -2) == LUA_TNIL) {
+#endif
+						lua_pop(L, 2);
+						return false;
+					}
+
+					object_hash = lua_touserdata(L, -1);
+					lua_pop(L, 1);
+					if (object_hash == type_hash) {
+						lua_pop(L, 1);
+						return true;
+					}
+				}
+
+				if (lua_getmetatable(L, -1)) {
+					lua_pushliteral(L, "__index");
+					lua_rawget(L, -2);
+					lua_replace(L, -3);
+					lua_pop(L, 1);
+					if (!lua_istable(L, -1)) {
+						lua_pop(L, 1);
+						return false;
+					}
+
+					lua_rawgeti(L, -1, meta_slot_type_hash);
+					object_hash = lua_touserdata(L, -1);
+					lua_pop(L, 1);
+					if (object_hash == type_hash) {
+						lua_pop(L, 1);
+						return true;
+					}
+				} else {
+					lua_pop(L, 1);
+					return false;
+				}
+			}
 		}
 
 		template <typename type_t>
@@ -3218,7 +3298,7 @@ namespace iris {
 					return value_t(luaL_ref(L, LUA_REGISTRYINDEX));
 				}
 			} else if constexpr (is_shared_ref_t<value_t>::value) {
-				return get_variable<typename value_t::internal_type_t>(L, index);
+				return get_variable<typename value_t::internal_type_t, skip_checks>(L, index);
 			} else if constexpr (std::is_same_v<value_t, bool>) {
 				return static_cast<value_t>(lua_toboolean(L, index));
 			} else if constexpr (std::is_same_v<value_t, void*> || std::is_same_v<value_t, const void*>) {
@@ -3452,7 +3532,7 @@ namespace iris {
 				using required_type_t = typename value_t::required_type_t;
 				check_result = check_required_parameters<required_type_t>(L, env_count, up_base, use_this, index, throw_error);
 				if (check_result) {
-					auto var = get_variable<required_type_t>(L, var_index);
+					auto var = get_variable<required_type_t, true>(L, var_index);
 					check_result = !!var;
 
 					if constexpr (std::is_base_of_v<ref_t, required_type_t>) {
@@ -3905,6 +3985,16 @@ namespace iris {
 #else
 			if (lua_rawget(L, lua_upvalueindex(1)) == LUA_TFUNCTION) {
 #endif
+				// fast path: invoke 0-upvalue C getter directly without a nested lua_call frame
+				lua_CFunction fn = lua_tocfunction(L, -1);
+				if (fn != nullptr) {
+					if (lua_getupvalue(L, -1, 1) == nullptr) {
+						lua_pop(L, 1);
+						return fn(L);
+					}
+					lua_pop(L, 1);
+				}
+
 				lua_insert(L, -3);
 				lua_call(L, 2, 1);
 				return 1;
@@ -3933,6 +4023,16 @@ namespace iris {
 #else
 			if (lua_rawget(L, lua_upvalueindex(1)) == LUA_TFUNCTION) {
 #endif
+				// fast path: invoke 0-upvalue C setter directly without a nested lua_call frame
+				lua_CFunction fn = lua_tocfunction(L, -1);
+				if (fn != nullptr) {
+					if (lua_getupvalue(L, -1, 1) == nullptr) {
+						lua_pop(L, 1);
+						return fn(L);
+					}
+					lua_pop(L, 1);
+				}
+
 				lua_insert(L, -4);
 				lua_call(L, 3, 1);
 				return 1;
@@ -3982,7 +4082,7 @@ namespace iris {
 			using value_t = decltype(object->*prop);
 			check_required_parameters<std::remove_reference_t<value_t>>(L, 0, 0, false, 3, true);
 			if constexpr (!std::is_const_v<std::remove_reference_t<value_t>>) {
-				object->*prop = get_variable<std::remove_reference_t<value_t>>(L, 3);
+				object->*prop = get_variable<std::remove_reference_t<value_t>, true>(L, 3);
 				return 0;
 			} else {
 				return syserror(L, "error.exec", "Cannot modify const member of type %s.\n", get_lua_name<type_t>());
@@ -4163,9 +4263,9 @@ namespace iris {
 			}
 
 			if constexpr (std::is_member_function_pointer_v<decltype(setter)>) {
-				(object->*setter)(get_variable<value_t>(L, 3));
+				(object->*setter)(get_variable<value_t, true>(L, 3));
 			} else {
-				setter(object, get_variable<value_t>(L, 3));
+				setter(object, get_variable<value_t, true>(L, 3));
 			}
 
 			return 0;
