@@ -5,9 +5,16 @@
 \* Models:
 \*   - Non-power-of-two ElementCount (e.g. 3) with finite CounterLimit (e.g. 12)
 \*     so step_counter / diff_counter wrap-around is exhaustively checked.
-\*   - Multi-node chaining (chain_node reusing pre-allocated `existing` nodes
+\*   - Multi-node chaining (chain_and_fill reusing pre-allocated `existing` nodes
 \*     OR allocating a fresh node), cleanup_empty reclaiming drained head nodes,
 \*     reset(reserved) keeping up to `reserved` capacity across pre-allocated nodes.
+\*   - Exception-safety rollback edges:
+\*       * PushChainThrow: throw during chain_and_fill (element ctor / node_t ctor /
+\*         node_insert) rolls back fresh or reserved node without publishing an empty
+\*         push_head, leaking nodes, or desyncing quick_nodes.
+\*       * BatchPopPartialThrow: throw mid-pop(from, to) after popping a prefix
+\*         advances pop_count by the exact popped count via publish_guard_t without
+\*         double-destroying or losing remaining elements.
 \*   - iris_queue_list_t::iterator::step() / operator+(), copy() across nodes,
 \*     and iris_queue_quick_list_t::locate_node(index) binary search.
 \*
@@ -285,7 +292,53 @@ Reset(reserved) ==
           /\ ops_done' = ops_done + 1
           /\ UNCHANGED <<next_val, iter_error, locate_error, copy_error>>
 
-\* Action 4: Verify iterator traversal and locate_node against oracle
+\* Action 4: Exception during chain_and_fill (when push_head is full):
+\* Models throw in element ctor / node_t ctor / node_insert on either reserved
+\* `existing` node or freshly allocated node. With chain_and_fill's RAII guards,
+\* `existing` is reset back to empty (at `begin`) or fresh `p` is destroyed and
+\* deallocated, leaving push_head, quick_nodes, and oracle unchanged.
+PushChainThrow ==
+    /\ ops_done < MaxOps
+    /\ NodeFull(push_head)
+    /\ LET existing == nodes[push_head].next
+           begin == nodes[push_head].push_cnt
+       IN IF existing /= NULL THEN
+              \* existing->reset(begin), fill/node_insert throws, guard calls existing->reset(begin)
+              LET reset_ex == [nodes[existing] EXCEPT
+                                 !.pop_cnt = begin,
+                                 !.push_cnt = begin,
+                                 !.slots = EmptySlots]
+              IN /\ nodes' = [nodes EXCEPT ![existing] = reset_ex]
+                 /\ UNCHANGED <<push_head, pop_head, quick_nodes, oracle, next_val,
+                                iter_error, locate_error, copy_error>>
+                 /\ ops_done' = ops_done + 1
+          ELSE
+              \* fresh node allocated, fill/node_insert throws, alloc_node_guard frees it
+              /\ FreeNodeIds /= {}
+              /\ UNCHANGED <<nodes, push_head, pop_head, quick_nodes, oracle, next_val,
+                             iter_error, locate_error, copy_error>>
+              /\ ops_done' = ops_done + 1
+
+\* Action 5: Exception mid-pop(from, to) after popping 1 element cleanly and throwing
+\* on the 2nd element's move-assignment (mirrors publish_guard_t in iris_queue_t::pop).
+\* Note: single-node pop(from, to) pops at least 1 element from pop_head when
+\* NodeSize(pop_head) >= 2 and leaves the throwing element live at pop_head's front.
+BatchPopPartialThrow ==
+    /\ ops_done < MaxOps
+    /\ Len(oracle) >= 2
+    /\ NodeSize(pop_head) >= 2
+    /\ LET h0 == pop_head
+           r == nodes[h0].pop_cnt
+           val == nodes[h0].slots[r % ElementCount]
+           new_r == StepCounter(r, 1)
+       IN /\ val = Head(oracle)
+          /\ nodes' = [nodes EXCEPT ![h0].pop_cnt = new_r]
+          /\ oracle' = Tail(oracle)
+          /\ ops_done' = ops_done + 1
+          /\ UNCHANGED <<push_head, pop_head, quick_nodes, next_val,
+                         iter_error, locate_error, copy_error>>
+
+\* Action 6: Verify iterator traversal and locate_node against oracle
 VerifyRead ==
     /\ ops_done < MaxOps
     /\ LET collected == IterCollect(BeginNode, BeginIdx, EndIdx, MaxNodes * ElementCount + 2)
@@ -311,6 +364,8 @@ Next ==
     \/ PopBack
     \/ Reset(0)
     \/ Reset(2 * ElementCount)
+    \/ PushChainThrow
+    \/ BatchPopPartialThrow
     \/ VerifyRead
     \/ Done
 
@@ -318,6 +373,14 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 \* Safety Invariants
+
+RECURSIVE ActiveChain(_, _)
+ActiveChain(p, limit) ==
+    IF p = NULL \/ limit = 0 THEN <<>>
+    ELSE IF p = push_head THEN <<p>>
+    ELSE <<p>> \o ActiveChain(nodes[p].next, limit - 1)
+
+SeqElems(s) == { s[i] : i \in 1..Len(s) }
 
 TypeOK ==
     /\ push_head \in NodeIds
@@ -344,5 +407,18 @@ LocateNodeMatchesOracle ==
 QuickNodesMonotonic ==
     \A i \in 1..(Len(quick_nodes) - 1) :
         DiffCounter(nodes[quick_nodes[i + 1]].push_cnt, nodes[quick_nodes[i]].push_cnt) >= 0
+
+\* No empty push_head is ever published when another node precedes it (required by pop_back)
+NoEmptyActivePushHead ==
+    (push_head /= pop_head) => ~NodeEmpty(push_head)
+
+\* quick_nodes matches the active chain [pop_head .. push_head] 1-to-1
+QuickNodesSynced ==
+    FixReservedNodes => (quick_nodes = ActiveChain(pop_head, MaxNodes))
+
+\* Every allocated node is reachable from pop_head (no leaked nodes on throw/reset/pop)
+NoLeakedNodes ==
+    LET reachable == SeqElems(ChainFrom(pop_head, MaxNodes))
+    IN \A id \in NodeIds : nodes[id].alloc => (id \in reachable)
 
 =============================================================================

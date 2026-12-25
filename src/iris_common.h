@@ -1607,41 +1607,60 @@ namespace iris {
 				return from;
 			}
 
-			iterator_t org = from;
+			size_t written = 0;
+			struct publish_guard_t {
+				iris_queue_t& self;
+				size_t w;
+				size_t& written;
+				~publish_guard_t() noexcept {
+					if (written != 0) {
+						self.push_count.store_release(step_counter(w, static_cast<ptrdiff_t>(written)));
+					}
+				}
+			} publish_guard{ *this, w, written };
+
 			size_t windex = w % element_count;
 			const size_t rindex = r % element_count;
 
 			if (rindex <= windex) {
 				while (from != to && windex < element_count) {
-					new (&ring_buffer[windex++]) element_t(*from++);
+					new (&ring_buffer[windex]) element_t(*from);
+					++written;
+					++windex;
+					++from;
 				}
 
 				windex = 0;
 			}
 
 			while (from != to && windex < rindex) {
-				new (&ring_buffer[windex++]) element_t(*from++);
+				new (&ring_buffer[windex]) element_t(*from);
+				++written;
+				++windex;
+				++from;
 			}
 
-			push_count.store_release(step_counter(w, from - org));
 			return from;
 		}
 
 		static constexpr size_t stream_min_bytes = 512;
 
 		template <typename iterator_t>
-		iterator_t stream_fill_fallback(iterator_t from, size_t wbegin, size_t n) {
+		iterator_t stream_fill_fallback(iterator_t from, size_t wbegin, size_t n, size_t& written) {
 			size_t i = wbegin;
 			const size_t wend_clamped = i + n;
 			while (i < wend_clamped) {
-				new (&ring_buffer[i++]) element_t(*from++);
+				new (&ring_buffer[i]) element_t(*from);
+				++written;
+				++i;
+				++from;
 			}
 			return from;
 		}
 
 #if IRIS_NT_STREAM
 		template <typename iterator_t>
-		iterator_t stream_fill_dispatch(iterator_t from, size_t wbegin, size_t n, bool& streamed, std::true_type) {
+		iterator_t stream_fill_dispatch(iterator_t from, size_t wbegin, size_t n, bool& streamed, size_t& written, std::true_type) {
 			const size_t bytes = n * sizeof(element_t);
 			if (bytes >= stream_min_bytes) {
 				uint8_t* dst = reinterpret_cast<uint8_t*>(&ring_buffer[wbegin]);
@@ -1665,22 +1684,23 @@ namespace iris {
 
 				streamed = true;
 				std::advance(from, static_cast<ptrdiff_t>(n));
+				written += n;
 				return from;
 			}
 
-			return stream_fill_fallback(from, wbegin, n);
+			return stream_fill_fallback(from, wbegin, n, written);
 		}
 #endif
 
 		template <typename iterator_t>
-		iterator_t stream_fill_dispatch(iterator_t from, size_t wbegin, size_t n, bool&, std::false_type) {
-			return stream_fill_fallback(from, wbegin, n);
+		iterator_t stream_fill_dispatch(iterator_t from, size_t wbegin, size_t n, bool&, size_t& written, std::false_type) {
+			return stream_fill_fallback(from, wbegin, n, written);
 		}
 
 		// copy slots [wbegin, wend) from `from` (bounded by `to`), large runs go
 		// through NT stores; returns the iterator after the last element.
 		template <typename iterator_t>
-		iterator_t stream_fill(iterator_t from, iterator_t to, size_t wbegin, size_t wend, bool& streamed) {
+		iterator_t stream_fill(iterator_t from, iterator_t to, size_t wbegin, size_t wend, bool& streamed, size_t& written) {
 			const size_t n = std::min(static_cast<size_t>(std::distance(from, to)), wend - wbegin);
 #if IRIS_NT_STREAM
 			using iter_value_t = typename std::remove_cv<typename std::iterator_traits<iterator_t>::value_type>::type;
@@ -1689,10 +1709,10 @@ namespace iris {
 				std::is_trivially_copyable<element_t>::value &&
 				is_contiguous_iterator_t<iterator_t>::value &&
 				std::is_same<iter_value_t, typename std::remove_cv<element_t>::type>::value>;
-			return stream_fill_dispatch(from, wbegin, n, streamed, can_stream_t());
+			return stream_fill_dispatch(from, wbegin, n, streamed, written, can_stream_t());
 #else
 			(void)streamed;
-			return stream_fill_fallback(from, wbegin, n);
+			return stream_fill_fallback(from, wbegin, n, written);
 #endif
 		}
 
@@ -1709,31 +1729,41 @@ namespace iris {
 				return from;
 			}
 
-			iterator_t org = from;
+			size_t written = 0;
+			bool streamed = false;
+			struct publish_guard_t {
+				iris_queue_t& self;
+				size_t w;
+				size_t& written;
+				bool& streamed;
+				~publish_guard_t() noexcept {
+					if (written != 0) {
+						// non-temporal stores are weakly ordered: make them globally visible
+						// before publishing the counter, regardless of enable_memory_fence.
+#if IRIS_NT_STREAM
+						if (streamed) {
+							IRIS_SFENCE();
+						}
+#else
+						IRIS_ASSERT(!streamed);
+#endif
+						self.push_count.store_release(step_counter(w, static_cast<ptrdiff_t>(written)));
+					}
+				}
+			} publish_guard{ *this, w, written, streamed };
+
 			size_t windex = w % element_count;
 			const size_t rindex = r % element_count;
-			bool streamed = false;
 
 			if (rindex <= windex) {
-				from = stream_fill(from, to, windex, element_count, streamed);
+				from = stream_fill(from, to, windex, element_count, streamed, written);
 				windex = 0;
 			}
 
 			if (from != to && windex < rindex) {
-				from = stream_fill(from, to, windex, rindex, streamed);
+				from = stream_fill(from, to, windex, rindex, streamed, written);
 			}
 
-			// non-temporal stores are weakly ordered: make them globally visible
-			// before publishing the counter, regardless of enable_memory_fence.
-#if IRIS_NT_STREAM
-			if (streamed) {
-				IRIS_SFENCE();
-			}
-#else
-			IRIS_ASSERT(!streamed);
-#endif
-
-			push_count.store_release(step_counter(w, from - org));
 			return from;
 		}
 
@@ -1807,27 +1837,43 @@ namespace iris {
 				return from;
 			}
 
-			iterator_t org = from;
+			size_t popped = 0;
+			struct publish_guard_t {
+				iris_queue_t& self;
+				size_t r;
+				size_t& popped;
+				~publish_guard_t() noexcept {
+					if (popped != 0) {
+						self.pop_count.store_release(step_counter(r, static_cast<ptrdiff_t>(popped)));
+					}
+				}
+			} publish_guard{ *this, r, popped };
+
 			const size_t windex = w % element_count;
 			size_t rindex = r % element_count;
 
 			if (windex <= rindex) {
 				while (from != to && rindex < element_count) {
-					element_t& element = *reinterpret_cast<element_t*>(&ring_buffer[rindex++]);
-					*from++ = std::move(element);
+					element_t& element = *reinterpret_cast<element_t*>(&ring_buffer[rindex]);
+					*from = std::move(element);
 					element.~element_t();
+					++popped;
+					++rindex;
+					++from;
 				}
 
 				rindex = 0;
 			}
 
 			while (from != to && rindex < windex) {
-				element_t& element = *reinterpret_cast<element_t*>(&ring_buffer[rindex++]);
-				*from++ = std::move(element);
+				element_t& element = *reinterpret_cast<element_t*>(&ring_buffer[rindex]);
+				*from = std::move(element);
 				element.~element_t();
+				++popped;
+				++rindex;
+				++from;
 			}
 
-			pop_count.store_release(step_counter(r, from - org));
 			return from;
 		}
 
@@ -2070,10 +2116,27 @@ namespace iris {
 			if (next_index > element_count) return nullptr; // non-continuous!
 
 			const size_t ret_index = push_index + pad;
+			size_t constructed = push_index;
+			struct rollback_guard_t {
+				storage_t* ring;
+				size_t begin;
+				size_t& end;
+				bool committed;
+				~rollback_guard_t() noexcept {
+					if (!committed) {
+						for (size_t j = begin; j != end; j++) {
+							reinterpret_cast<element_t*>(&ring[j])->~element_t();
+						}
+					}
+				}
+			} rollback_guard{ ring_buffer, push_index, constructed, false };
+
 			for (size_t i = push_index; i != next_index; i++) {
 				new (&ring_buffer[i]) element_t();
+				constructed = i + 1;
 			}
 
+			rollback_guard.committed = true;
 			push_count.store_release(step_counter(w, static_cast<ptrdiff_t>(total)));
 			return reinterpret_cast<element_t*>(ring_buffer + ret_index);
 		}
@@ -2329,9 +2392,31 @@ namespace iris {
 		iris_queue_list_t(const iris_queue_list_t& rhs) = delete;
 		iris_queue_list_t& operator = (const iris_queue_list_t& rhs) = delete;
 
+		struct alloc_node_guard_t {
+			iris_queue_list_t& self;
+			node_t* node;
+			bool constructed;
+
+			alloc_node_guard_t(iris_queue_list_t& s, node_t* p) noexcept : self(s), node(p), constructed(false) {}
+			~alloc_node_guard_t() noexcept {
+				if (node != nullptr) {
+					if (constructed) {
+						node->~node_t();
+					}
+					self.node_allocator_t::deallocate(node, 1);
+				}
+			}
+
+			void release() noexcept {
+				node = nullptr;
+			}
+		};
+
 		explicit iris_queue_list_t(const node_allocator_t& allocator) : node_allocator_t(allocator), push_head(nullptr), pop_head(nullptr) {
 			node_t* p = node_allocator_t::allocate(1);
+			alloc_node_guard_t alloc_guard(*this, p);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), 0);
+			alloc_guard.release();
 			push_head.store_relaxed(p);
 			pop_head.store_relaxed(p);
 			iterator_counter = element_count;
@@ -2339,7 +2424,9 @@ namespace iris {
 
 		iris_queue_list_t() : push_head(nullptr), pop_head(nullptr) {
 			node_t* p = node_allocator_t::allocate(1);
+			alloc_node_guard_t alloc_guard(*this, p);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), 0);
+			alloc_guard.release();
 			push_head.store_relaxed(p);
 			pop_head.store_relaxed(p);
 			iterator_counter = element_count;
@@ -2388,21 +2475,72 @@ namespace iris {
 			node_t* existing = head->next.load_relaxed();
 			if (existing != nullptr) {
 				existing->reset(begin);
+				invoke_node_insert<listener_t>(existing);
 				iterator_counter = node_t::step_counter(begin, element_count);
 				push_head.store_release(existing);
-				invoke_node_insert<listener_t>(existing);
 				return existing;
 			}
 
 			node_t* p = node_allocator_t::allocate(1);
+			alloc_node_guard_t alloc_guard(*this, p);
 			new (p) node_t(static_cast<node_allocator_t&>(*this), begin);
+			alloc_guard.constructed = true;
+			invoke_node_insert<listener_t>(p);
+			alloc_guard.release();
+
 			iterator_counter = node_t::step_counter(begin, element_count);
 
 			// chain new node_t at head.
 			head->next.store_release(p);
 			push_head.store_release(p);
-			invoke_node_insert<listener_t>(p);
 			return p;
+		}
+
+		// Exception-safe chain + initial fill: fill and register the next node BEFORE
+		// publishing head->next / push_head, so any throw in allocation, element
+		// construction, or listener registration rolls back cleanly without leaking or
+		// publishing an empty push_head or desyncing quick_list indices.
+		template <typename fill_t>
+		auto chain_and_fill(fill_t&& fill) -> decltype(fill(std::declval<node_t*>())) {
+			node_t* head = push_head.load_relaxed();
+			const size_t begin = head->end_index();
+			node_t* existing = head->next.load_relaxed();
+			if (existing != nullptr) {
+				existing->reset(begin);
+				struct existing_guard_t {
+					node_t* node;
+					size_t begin;
+					~existing_guard_t() noexcept {
+						if (node != nullptr) {
+							node->reset(begin);
+						}
+					}
+				} existing_guard{ existing, begin };
+
+				auto result = fill(existing);
+				invoke_node_insert<listener_t>(existing);
+				existing_guard.node = nullptr;
+
+				iterator_counter = node_t::step_counter(begin, element_count);
+				push_head.store_release(existing);
+				return result;
+			}
+
+			node_t* p = node_allocator_t::allocate(1);
+			alloc_node_guard_t alloc_guard(*this, p);
+			new (p) node_t(static_cast<node_allocator_t&>(*this), begin);
+			alloc_guard.constructed = true;
+
+			auto result = fill(p);
+			invoke_node_insert<listener_t>(p);
+			alloc_guard.release();
+
+			iterator_counter = node_t::step_counter(begin, element_count);
+
+			// chain new node_t at head.
+			head->next.store_release(p);
+			push_head.store_release(p);
+			return result;
 		}
 
 		template <typename input_element_t>
@@ -2414,7 +2552,9 @@ namespace iris {
 			// exact cross-line full() read only happens once per capacity window.)
 			element_t* w = push_head.load_relaxed()->push(std::forward<input_element_t>(t));
 			if (w == nullptr) {
-				w = chain_node()->push(std::forward<input_element_t>(t));
+				w = chain_and_fill([&t](node_t* n) {
+					return n->push(std::forward<input_element_t>(t));
+				});
 			}
 
 			return w;
@@ -2427,7 +2567,9 @@ namespace iris {
 
 			while (from != to) {
 				// full
-				from = chain_node()->push(from, to);
+				from = chain_and_fill([&from, &to](node_t* n) {
+					return n->push(from, to);
+				});
 			}
 
 			return from;
@@ -2442,7 +2584,9 @@ namespace iris {
 
 			while (from != to) {
 				// full
-				from = chain_node()->push_stream(from, to);
+				from = chain_and_fill([&from, &to](node_t* n) {
+					return n->push_stream(from, to);
+				});
 			}
 
 			return from;
@@ -3136,6 +3280,7 @@ namespace iris {
 
 		void node_insert(node_t* node) {
 			IRIS_ASSERT(iris_binary_find(address_to_nodes.begin(), address_to_nodes.end(), node->get_base_address()) == address_to_nodes.end());
+			nodes.reserve(nodes.size() + 1);
 			iris_binary_insert(address_to_nodes, iris_make_key_value(node->get_base_address(), node));
 			nodes.emplace_back(node);
 		}
@@ -3440,12 +3585,15 @@ namespace iris {
 				typename storage_t::node_t* next = head->next.load_relaxed();
 				if (next == nullptr) {
 					auto* p = storage_t::node_allocator_t::allocate(1);
+					typename storage_t::alloc_node_guard_t alloc_guard(*this, p);
 					new (p) typename storage_t::node_t(static_cast<typename storage_t::node_allocator_t&>(*this), storage_t::iterator_counter);
-					storage_t::iterator_counter = storage_t::node_t::step_counter(storage_t::iterator_counter, storage_t::element_count);
+					alloc_guard.constructed = true;
 
 					address = p->allocate(count, alignment); // must success
 					IRIS_ASSERT(address != nullptr);
+					alloc_guard.release();
 
+					storage_t::iterator_counter = storage_t::node_t::step_counter(storage_t::iterator_counter, storage_t::element_count);
 					head->next.store_relaxed(p);
 					// no memory fence
 					storage_t::push_head.store_relaxed(p);

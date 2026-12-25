@@ -18,6 +18,7 @@ using block_allocator_t = iris_block_allocator_t<element_t>;
 struct counters_t {
 	size_t live = 0;
 	size_t total = 0;
+	int fail_after = -1;
 };
 
 template <typename element_t>
@@ -42,6 +43,13 @@ struct counting_allocator_t : iris_block_allocator_t<element_t> {
 
 	element_t* allocate(size_t n) {
 		if (counters != nullptr) {
+			if (counters->fail_after == 0) {
+				counters->fail_after = -1;
+				throw std::bad_alloc();
+			}
+			if (counters->fail_after > 0) {
+				--counters->fail_after;
+			}
 			counters->live++;
 			counters->total++;
 		}
@@ -707,6 +715,270 @@ int main(void) {
 		// Final reset(0) frees all reserved nodes cleanly
 		ql.reset(0);
 		IRIS_ASSERT(ql.empty());
+	}
+
+	// Regression: exception safety for iris_queue_t (batch push/pop/allocate) and
+	// iris_queue_quick_list_t (chain_and_fill element ctor throw & allocator bad_alloc).
+	{
+		struct tracked_t {
+			static int& live_count() {
+				static int c = 0;
+				return c;
+			}
+			static int& throw_on_copy() {
+				static int n = -1;
+				return n;
+			}
+			static int& throw_on_default() {
+				static int n = -1;
+				return n;
+			}
+			static int& throw_on_move_assign() {
+				static int n = -1;
+				return n;
+			}
+
+			int value;
+			bool alive;
+
+			tracked_t() : value(0), alive(true) {
+				if (throw_on_default() == 0) {
+					throw_on_default() = -1;
+					throw std::runtime_error("default ctor throw");
+				}
+				if (throw_on_default() > 0) --throw_on_default();
+				++live_count();
+			}
+			explicit tracked_t(int v) : value(v), alive(true) {
+				++live_count();
+			}
+			tracked_t(const tracked_t& rhs) : value(rhs.value), alive(true) {
+				if (throw_on_copy() == 0) {
+					throw_on_copy() = -1;
+					throw std::runtime_error("copy ctor throw");
+				}
+				if (throw_on_copy() > 0) --throw_on_copy();
+				++live_count();
+			}
+			tracked_t(tracked_t&& rhs) noexcept : value(rhs.value), alive(true) {
+				rhs.value = -999;
+				++live_count();
+			}
+			tracked_t& operator = (tracked_t&& rhs) {
+				if (throw_on_move_assign() == 0) {
+					throw_on_move_assign() = -1;
+					throw std::runtime_error("move assign throw");
+				}
+				if (throw_on_move_assign() > 0) --throw_on_move_assign();
+				value = rhs.value;
+				rhs.value = -999;
+				return *this;
+			}
+			~tracked_t() noexcept {
+				IRIS_ASSERT(alive);
+				alive = false;
+				--live_count();
+			}
+		};
+
+		// 1) iris_queue_t::push(from, to) throwing mid-batch publishes constructed prefix with zero leaks
+		tracked_t::live_count() = 0;
+		{
+			iris_queue_t<tracked_t> q;
+			std::vector<tracked_t> src;
+			for (int i = 0; i < 6; i++) src.emplace_back(10 + i);
+
+			tracked_t::throw_on_copy() = 3; // 3 succeed, 4th throws
+			bool caught = false;
+			try {
+				q.push(src.begin(), src.end());
+			} catch (const std::runtime_error&) {
+				caught = true;
+			}
+			IRIS_ASSERT(caught);
+			IRIS_ASSERT(q.size() == 3);
+			for (int i = 0; i < 3; i++) {
+				IRIS_ASSERT(q.top().value == 10 + i);
+				q.pop();
+			}
+			IRIS_ASSERT(q.empty());
+		}
+		IRIS_ASSERT(tracked_t::live_count() == 0);
+
+		// 2) iris_queue_t::pop(from, to) throwing mid-batch advances pop_count by exact popped count (no double-destroy)
+		{
+			iris_queue_t<tracked_t> q;
+			for (int i = 0; i < 5; i++) q.push(tracked_t(20 + i));
+			std::vector<tracked_t> dst(5);
+
+			tracked_t::throw_on_move_assign() = 2; // 2 succeed, 3rd throws
+			bool caught = false;
+			try {
+				q.pop(dst.begin(), dst.end());
+			} catch (const std::runtime_error&) {
+				caught = true;
+			}
+			IRIS_ASSERT(caught);
+			IRIS_ASSERT(q.size() == 3);
+			IRIS_ASSERT(dst[0].value == 20 && dst[1].value == 21);
+			// Remaining 3 elements (including the one whose move-assign threw) are still live and valid
+			IRIS_ASSERT(q.top().value == 22);
+			for (int i = 2; i < 5; i++) {
+				IRIS_ASSERT(q.top().value == 20 + i);
+				q.pop();
+			}
+			IRIS_ASSERT(q.empty());
+		}
+		IRIS_ASSERT(tracked_t::live_count() == 0);
+
+		// 3) iris_queue_t::allocate() throwing mid-construction rolls back with zero leaks
+		{
+			iris_queue_t<tracked_t> q;
+			tracked_t::throw_on_default() = 2; // 2 succeed, 3rd throws
+			bool caught = false;
+			try {
+				q.allocate(4, 1);
+			} catch (const std::runtime_error&) {
+				caught = true;
+			}
+			IRIS_ASSERT(caught);
+			IRIS_ASSERT(q.empty());
+		}
+		IRIS_ASSERT(tracked_t::live_count() == 0);
+
+		// 4) iris_queue_quick_list_t::push() throwing in element ctor across chunk boundary
+		//    (both fresh node and reserved node after reset(2*cap)): no empty push_head, pop_back() safe
+		{
+			using tracked_ql_t = iris_queue_quick_list_t<tracked_t, iris_default_block_allocator_t>;
+			tracked_ql_t ql;
+			constexpr size_t cap = tracked_ql_t::element_count;
+			for (size_t i = 0; i < cap; i++) {
+				ql.push(tracked_t(static_cast<int>(100 + i)));
+			}
+
+			// Fresh node chain boundary: copy ctor throws -> push_head stays on node0 (non-empty)
+			tracked_t probe(999);
+			tracked_t::throw_on_copy() = 0;
+			bool caught = false;
+			try {
+				ql.push(probe);
+			} catch (const std::runtime_error&) {
+				caught = true;
+			}
+			IRIS_ASSERT(caught);
+			IRIS_ASSERT(ql.size() == cap);
+			ql.pop_back(); // must NOT assert on empty push_head
+			IRIS_ASSERT(ql.size() == cap - 1);
+
+			// Now grow to 2 nodes, reset keeping 2 reserved, refill node0, throw on reserved node1
+			ql.push(tracked_t(500));
+			ql.push(tracked_t(501));
+			ql.reset(2 * cap);
+			for (size_t i = 0; i < cap; i++) {
+				ql.push(tracked_t(static_cast<int>(200 + i)));
+			}
+			tracked_t::throw_on_copy() = 0;
+			caught = false;
+			try {
+				ql.push(probe);
+			} catch (const std::runtime_error&) {
+				caught = true;
+			}
+			IRIS_ASSERT(caught);
+			IRIS_ASSERT(ql.size() == cap);
+			ql.pop_back();
+			IRIS_ASSERT(ql.size() == cap - 1);
+			ql.push(tracked_t(600));
+			ql.push(tracked_t(601));
+			IRIS_ASSERT(ql.size() == cap + 1);
+			IRIS_ASSERT(ql.get(ql.begin_index() + cap).value == 601);
+		}
+		IRIS_ASSERT(tracked_t::live_count() == 0);
+
+		// 5) iris_queue_quick_list_t with fault-injecting allocator: bad_alloc at every allocation
+		//    step during chain_and_fill (node_t alloc, ring_buffer alloc, vector node_insert realloc)
+		//    and during constructor. Every failure must roll back cleanly with zero leaked blocks or desync.
+		{
+			using fault_ql_t = iris_queue_quick_list_t<int, counting_allocator_t>;
+			constexpr size_t cap = fault_ql_t::element_count;
+
+			// 5a: iris_queue_list_t constructor bad_alloc at each step (node_t alloc & ring_buffer alloc)
+			// (Note: std::vector(const Alloc&) is noexcept in C++17, and MSVC Debug allocates
+			//  _Container_proxy inside it, so constructor fault-injection targets iris_queue_list_t directly.)
+			using fault_list_t = iris_queue_list_t<int, counting_allocator_t>;
+			for (int k = 0; k < 3; k++) {
+				counters_t c;
+				c.fail_after = k;
+				counting_allocator_t<typename fault_list_t::node_t> alloc(c);
+				try {
+					fault_list_t ql(alloc);
+					ql.push(42);
+					IRIS_ASSERT(ql.top() == 42);
+				} catch (const std::bad_alloc&) {
+				}
+				IRIS_ASSERT(c.live == 0);
+			}
+
+			// 5b: chain_and_fill bad_alloc at each step (node_t alloc, ring_buffer alloc,
+			//     nodes.reserve, address_to_nodes insert) on fresh node AND reserved node
+			for (int k = 0; k < 6; k++) {
+				counters_t c;
+				counting_allocator_t<typename fault_ql_t::node_t> alloc(c);
+				{
+					fault_ql_t ql(alloc);
+					for (size_t i = 0; i < cap; i++) {
+						ql.push(static_cast<int>(i + 1));
+					}
+
+					// Inject bad_alloc at the k-th allocation inside chain_and_fill (fresh node)
+					c.fail_after = k;
+					bool threw = false;
+					try {
+						ql.push(9001);
+					} catch (const std::bad_alloc&) {
+						threw = true;
+					}
+					c.fail_after = -1;
+
+					if (threw) {
+						// Container must remain completely intact at size == cap, pop_back safe,
+						// and a subsequent retry must succeed cleanly.
+						IRIS_ASSERT(ql.size() == cap);
+						IRIS_ASSERT(ql.get(ql.begin_index() + cap - 1) == static_cast<int>(cap));
+						ql.pop_back();
+						IRIS_ASSERT(ql.size() == cap - 1);
+						ql.push(static_cast<int>(cap));
+						ql.push(9001);
+					}
+					IRIS_ASSERT(ql.size() == cap + 1);
+					IRIS_ASSERT(ql.get(ql.begin_index() + cap) == 9001);
+
+					// Also test reserved-node chain_and_fill bad_alloc (node_insert vector realloc)
+					ql.reset(2 * cap);
+					for (size_t i = 0; i < cap; i++) {
+						ql.push(static_cast<int>(1000 + i));
+					}
+					c.fail_after = k;
+					threw = false;
+					try {
+						ql.push(9002);
+					} catch (const std::bad_alloc&) {
+						threw = true;
+					}
+					c.fail_after = -1;
+
+					if (threw) {
+						IRIS_ASSERT(ql.size() == cap);
+						ql.pop_back();
+						ql.push(static_cast<int>(1000 + cap - 1));
+						ql.push(9002);
+					}
+					IRIS_ASSERT(ql.size() == cap + 1);
+					IRIS_ASSERT(ql.get(ql.begin_index() + cap) == 9002);
+				}
+				IRIS_ASSERT(c.live == 0);
+			}
+		}
 	}
 	return 0;
 }
