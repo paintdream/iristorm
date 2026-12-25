@@ -1276,6 +1276,7 @@ namespace iris {
 			cd->type_hash = reinterpret_cast<const void*>(get_hash<type_t>());
 			cd->type_name = get_js_name<type_t>();
 			cd->vtable = &get_object_vtable<type_t>();
+			cd->ctor_class_id = reg->ctor_class_id;
 			JS_SetOpaque(ctor, cd);
 
 			JS_SetConstructorBit(ctx, ctor, true);
@@ -1390,6 +1391,11 @@ namespace iris {
 					JS_SetPrototype(ctx, target_proto, base_proto);
 				}
 				JS_SetPrototype(ctx, target_ctor, base_ctor);
+				if (ctor_data_t* base_cd = get_ctor_data(ctx, base_ctor)) {
+					if (ctor_data_t* target_cd = get_ctor_data(ctx, target_ctor)) {
+						target_cd->base_hash = base_cd->type_hash;
+					}
+				}
 				JS_FreeValue(ctx, base_proto);
 				JS_FreeValue(ctx, target_proto);
 			}
@@ -1739,13 +1745,14 @@ namespace iris {
 
 			if constexpr (std::is_member_object_pointer_v<decltype(ptr)>) {
 				check_matched_class_type<ptr, type_t>(ctx, current);
+				registry_t* reg = get_registry(ctx);
 				JSValue target = resolve_member_target(ctx, current);
 				JSAtom atom = to_atom(ctx, std::forward<key_t>(key));
 				if (atom != JS_ATOM_NULL) {
 					using member_traits_t = member_object_traits_t<decltype(ptr)>;
 					using owner_t = std::conditional_t<std::is_void_v<type_t>, typename member_traits_t::owner, type_t>;
-					JSValue getter = JS_NewCFunction2(ctx, &iris_quickjs_t::property_get_proxy<ptr, owner_t, ptr_type_t>, "get", 0, JS_CFUNC_generic, 0);
-					JSValue setter = JS_NewCFunction2(ctx, &iris_quickjs_t::property_set_proxy<ptr, owner_t, ptr_type_t>, "set", 1, JS_CFUNC_generic, 0);
+					JSValue getter = make_getter_magic_fn(ctx, &iris_quickjs_t::property_get_proxy<ptr, owner_t, ptr_type_t>, reg->object_class_id);
+					JSValue setter = make_setter_magic_fn(ctx, &iris_quickjs_t::property_set_proxy<ptr, owner_t, ptr_type_t>, reg->object_class_id);
 					if (JS_DefinePropertyGetSet(ctx, target, atom, getter, setter, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE) < 0) {
 						extract_exception(ctx);
 					}
@@ -1836,10 +1843,11 @@ namespace iris {
 			JSValue target = resolve_member_target(ctx, current);
 			JSAtom atom = to_atom(ctx, std::forward<key_t>(key));
 			if (atom != JS_ATOM_NULL) {
-				JSValue gfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_proxy_get_proxy<ptr, type_t, ptr_type_t>, "get", 0, JS_CFUNC_generic, 0);
+				registry_t* reg = get_registry(ctx);
+				JSValue gfn = make_getter_magic_fn(ctx, &iris_quickjs_t::property_proxy_get_proxy<ptr, type_t, ptr_type_t>, reg->object_class_id);
 				JSValue sfn = JS_UNDEFINED;
 				if constexpr (has_setter) {
-					sfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_proxy_set_proxy<ptr, type_t, ptr_type_t>, "set", 1, JS_CFUNC_generic, 0);
+					sfn = make_setter_magic_fn(ctx, &iris_quickjs_t::property_proxy_set_proxy<ptr, type_t, ptr_type_t>, reg->object_class_id);
 				} else {
 					sfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_readonly_set_proxy, "set", 1, JS_CFUNC_generic, 0);
 				}
@@ -1867,13 +1875,14 @@ namespace iris {
 			JSValue target = resolve_member_target(ctx, current);
 			JSAtom atom = to_atom(ctx, std::forward<key_t>(key));
 			if (atom != JS_ATOM_NULL) {
-				JSValue gfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_custom_get_proxy<getter, type_t, getter_type_t>, "get", 0, JS_CFUNC_generic, 0);
+				registry_t* reg = get_registry(ctx);
+				JSValue gfn = make_getter_magic_fn(ctx, &iris_quickjs_t::property_custom_get_proxy<getter, type_t, getter_type_t>, reg->object_class_id);
 				JSValue sfn = JS_UNDEFINED;
 				if constexpr (setter != nullptr) {
 					static_assert(std::is_member_function_pointer_v<decltype(setter)> || (std::is_pointer_v<decltype(setter)> && std::is_function_v<std::remove_pointer_t<decltype(setter)>>),
 						"A property setter must be a member or free function pointer.");
 					check_matched_class_type<setter, type_t>(ctx, current);
-					sfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_custom_set_proxy<setter, type_t, setter_type_t>, "set", 1, JS_CFUNC_generic, 0);
+					sfn = make_setter_magic_fn(ctx, &iris_quickjs_t::property_custom_set_proxy<setter, type_t, setter_type_t>, reg->object_class_id);
 				} else {
 					sfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_readonly_set_proxy, "set", 1, JS_CFUNC_generic, 0);
 				}
@@ -2140,8 +2149,10 @@ namespace iris {
 			static constexpr uint64_t magic_value = 0x49524953514A5331ULL;
 			uint64_t magic = magic_value;
 			const void* type_hash = nullptr;
+			const void* base_hash = nullptr;
 			const object_vtable_t* vtable = nullptr;
 			void* instance = nullptr;
+			JSClassID ctor_class_id = JS_INVALID_CLASS_ID;
 			bool is_view = false;
 		};
 
@@ -2149,10 +2160,24 @@ namespace iris {
 			static constexpr uint64_t magic_value = 0x4952495343544F52ULL;
 			uint64_t magic = magic_value;
 			const void* type_hash = nullptr;
+			const void* base_hash = nullptr;
 			const char* type_name = nullptr;
 			const object_vtable_t* vtable = nullptr;
+			JSClassID ctor_class_id = JS_INVALID_CLASS_ID;
 			JSValue new_handler = JS_UNDEFINED;
 		};
+
+		static JSValue make_getter_magic_fn(JSContext* ctx, JSValue (*fn)(JSContext*, JSValueConst, int), JSClassID cid) {
+			JSCFunctionType ft;
+			ft.getter_magic = fn;
+			return JS_NewCFunction2(ctx, ft.generic, "get", 0, JS_CFUNC_getter_magic, static_cast<int>(cid));
+		}
+
+		static JSValue make_setter_magic_fn(JSContext* ctx, JSValue (*fn)(JSContext*, JSValueConst, JSValueConst, int), JSClassID cid) {
+			JSCFunctionType ft;
+			ft.setter_magic = fn;
+			return JS_NewCFunction2(ctx, ft.generic, "set", 1, JS_CFUNC_setter_magic, static_cast<int>(cid));
+		}
 
 		struct pending_promise_t {
 			JSValue resolve = JS_UNDEFINED;
@@ -2173,7 +2198,6 @@ namespace iris {
 			JSClassID ctor_class_id = JS_INVALID_CLASS_ID;
 			JSClassID object_class_id = JS_INVALID_CLASS_ID;
 			JSClassID exotic_class_id = JS_INVALID_CLASS_ID;
-			int enter_depth = 0;
 			std::shared_ptr<std::atomic<bool>> vm_alive = std::make_shared<std::atomic<bool>>(true);
 			std::shared_ptr<local_cache_t> local_cache = std::make_shared<local_cache_t>();
 			std::unordered_map<const void*, JSValue> types_by_hash;
@@ -2184,25 +2208,49 @@ namespace iris {
 			JSValue systrap = JS_UNDEFINED;
 		};
 
-		// Refresh QuickJS stack_top on outermost C++ -> JS entry so a JSRuntime bound to
-		// an M:N iris warp can migrate safely across worker OS threads without false stack overflows.
+		// Refresh QuickJS stack_top on outermost C++ -> JS entry (or cross-runtime nesting)
+		// using zero-allocation thread-local tracking so M:N warps can migrate across OS threads
+		// without paying find_registry() lookup overhead on every call().
 		struct stack_top_guard_t {
-			registry_t* reg = nullptr;
+			JSRuntime* prev_rt = nullptr;
+			bool active = false;
+
 			explicit stack_top_guard_t(JSContext* ctx) noexcept {
-				reg = find_registry(ctx);
-				if (reg != nullptr) {
-					if (reg->enter_depth++ == 0) {
-						JS_UpdateStackTop(JS_GetRuntime(ctx));
+				if (ctx != nullptr) {
+					JSRuntime* rt = JS_GetRuntime(ctx);
+					auto& depth = tls_depth();
+					auto& cur_rt = tls_rt();
+					prev_rt = cur_rt;
+					if (depth++ == 0 || cur_rt != rt) {
+						JS_UpdateStackTop(rt);
+						cur_rt = rt;
 					}
-				} else if (ctx != nullptr) {
-					JS_UpdateStackTop(JS_GetRuntime(ctx));
+					active = true;
 				}
 			}
+
 			~stack_top_guard_t() noexcept {
-				if (reg != nullptr) {
-					reg->enter_depth--;
+				if (active) {
+					auto& depth = tls_depth();
+					auto& cur_rt = tls_rt();
+					if (--depth == 0) {
+						cur_rt = nullptr;
+					} else {
+						cur_rt = prev_rt;
+					}
 				}
 			}
+
+			static int& tls_depth() noexcept {
+				static thread_local int depth = 0;
+				return depth;
+			}
+
+			static JSRuntime*& tls_rt() noexcept {
+				static thread_local JSRuntime* rt = nullptr;
+				return rt;
+			}
+
 			stack_top_guard_t(const stack_top_guard_t&) = delete;
 			stack_top_guard_t& operator = (const stack_top_guard_t&) = delete;
 		};
@@ -2359,8 +2407,15 @@ namespace iris {
 		}
 
 		// --- Exotic class dispatchers (used by proxy_view_t) ---
+		// Entering these callbacks guarantees `obj` belongs to iris's exotic_class_id,
+		// so direct JS_GetOpaque avoids find_registry() completely.
+		static object_header_t* get_exotic_header_direct(JSValueConst obj) noexcept {
+			object_header_t* hdr = static_cast<object_header_t*>(JS_GetOpaque(obj, JS_GetClassID(obj)));
+			return (hdr != nullptr && hdr->magic == object_header_t::magic_value) ? hdr : nullptr;
+		}
+
 		static int exotic_get_own_property(JSContext* ctx, JSPropertyDescriptor* desc, JSValueConst obj, JSAtom prop) {
-			object_header_t* hdr = get_object_header(ctx, obj);
+			object_header_t* hdr = get_exotic_header_direct(obj);
 			if (hdr != nullptr && hdr->vtable != nullptr && hdr->vtable->exotic != nullptr && hdr->vtable->exotic->get_own_property != nullptr) {
 				return hdr->vtable->exotic->get_own_property(ctx, desc, obj, prop);
 			}
@@ -2368,7 +2423,7 @@ namespace iris {
 		}
 
 		static int exotic_get_own_property_names(JSContext* ctx, JSPropertyEnum** ptab, uint32_t* plen, JSValueConst obj) {
-			object_header_t* hdr = get_object_header(ctx, obj);
+			object_header_t* hdr = get_exotic_header_direct(obj);
 			if (hdr != nullptr && hdr->vtable != nullptr && hdr->vtable->exotic != nullptr && hdr->vtable->exotic->get_own_property_names != nullptr) {
 				return hdr->vtable->exotic->get_own_property_names(ctx, ptab, plen, obj);
 			}
@@ -2378,7 +2433,7 @@ namespace iris {
 		}
 
 		static int exotic_delete_property(JSContext* ctx, JSValueConst obj, JSAtom prop) {
-			object_header_t* hdr = get_object_header(ctx, obj);
+			object_header_t* hdr = get_exotic_header_direct(obj);
 			if (hdr != nullptr && hdr->vtable != nullptr && hdr->vtable->exotic != nullptr && hdr->vtable->exotic->delete_property != nullptr) {
 				return hdr->vtable->exotic->delete_property(ctx, obj, prop);
 			}
@@ -2386,7 +2441,7 @@ namespace iris {
 		}
 
 		static int exotic_has_property(JSContext* ctx, JSValueConst obj, JSAtom atom) {
-			object_header_t* hdr = get_object_header(ctx, obj);
+			object_header_t* hdr = get_exotic_header_direct(obj);
 			if (hdr != nullptr && hdr->vtable != nullptr && hdr->vtable->exotic != nullptr && hdr->vtable->exotic->has_property != nullptr) {
 				return hdr->vtable->exotic->has_property(ctx, obj, atom);
 			}
@@ -2397,7 +2452,7 @@ namespace iris {
 		}
 
 		static JSValue exotic_get_property(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValueConst receiver) {
-			object_header_t* hdr = get_object_header(ctx, obj);
+			object_header_t* hdr = get_exotic_header_direct(obj);
 			if (hdr != nullptr && hdr->vtable != nullptr && hdr->vtable->exotic != nullptr && hdr->vtable->exotic->get_property != nullptr) {
 				return hdr->vtable->exotic->get_property(ctx, obj, atom, receiver);
 			}
@@ -2408,7 +2463,7 @@ namespace iris {
 		}
 
 		static int exotic_set_property(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValueConst value, JSValueConst receiver, int flags) {
-			object_header_t* hdr = get_object_header(ctx, obj);
+			object_header_t* hdr = get_exotic_header_direct(obj);
 			if (hdr != nullptr && hdr->vtable != nullptr && hdr->vtable->exotic != nullptr && hdr->vtable->exotic->set_property != nullptr) {
 				return hdr->vtable->exotic->set_property(ctx, obj, atom, value, receiver, flags);
 			}
@@ -2562,6 +2617,21 @@ namespace iris {
 			return (hdr != nullptr && hdr->magic == object_header_t::magic_value) ? hdr : nullptr;
 		}
 
+		// Zero-lookup fast path when object_class_id was cached in callback `magic`.
+		static object_header_t* get_object_header_fast(JSContext* ctx, JSValueConst val, JSClassID known_cid) noexcept {
+			if (!JS_IsObject(val)) {
+				return nullptr;
+			}
+			if (known_cid != JS_INVALID_CLASS_ID) {
+				object_header_t* hdr = static_cast<object_header_t*>(JS_GetOpaque(val, known_cid));
+				if (hdr != nullptr && hdr->magic == object_header_t::magic_value) {
+					return hdr;
+				}
+				return get_object_header(ctx, val);
+			}
+			return get_object_header(ctx, val);
+		}
+
 		// return owned JSValue for the target object where member functions/properties should be attached:
 		// if `cur` is a registered class constructor, returns its `prototype`; otherwise dups `cur`.
 		static JSValue resolve_member_target(JSContext* ctx, JSValueConst cur) {
@@ -2710,7 +2780,13 @@ namespace iris {
 			hdr->type_hash = reinterpret_cast<const void*>(get_hash<type_t>());
 			hdr->vtable = &get_object_vtable<type_t>();
 			hdr->instance = p;
+			hdr->ctor_class_id = reg->ctor_class_id;
 			hdr->is_view = false;
+			if (ctor_data_t* cd = static_cast<ctor_data_t*>(JS_GetOpaque(ctor, reg->ctor_class_id))) {
+				if (cd->magic == ctor_data_t::magic_value) {
+					hdr->base_hash = cd->base_hash;
+				}
+			}
 
 			JSValue obj = JS_NewObjectProtoClass(ctx, proto, reg->object_class_id);
 			JS_FreeValue(ctx, proto);
@@ -2774,7 +2850,13 @@ namespace iris {
 			hdr->type_hash = reinterpret_cast<const void*>(get_hash<type_t>(object));
 			hdr->vtable = &get_object_vtable<type_t>();
 			hdr->instance = pp;
+			hdr->ctor_class_id = reg->ctor_class_id;
 			hdr->is_view = true;
+			if (ctor_data_t* cd = static_cast<ctor_data_t*>(JS_GetOpaque(ctor, reg->ctor_class_id))) {
+				if (cd->magic == ctor_data_t::magic_value) {
+					hdr->base_hash = cd->base_hash;
+				}
+			}
 
 			JSValue obj = JS_NewObjectProtoClass(ctx, proto, reg->object_class_id);
 			JS_FreeValue(ctx, proto);
@@ -2791,14 +2873,9 @@ namespace iris {
 			return obj;
 		}
 
-		// --- Object type check (O(1) exact fast path + prototype chain walk for inheritance) ---
+		// --- Object type check (O(1) exact & single-base fast path + zero-registry prototype chain walk) ---
 		template <typename type_t>
-		static bool check_object_type(JSContext* ctx, JSValueConst val) noexcept {
-			object_header_t* hdr = get_object_header(ctx, val);
-			if (hdr == nullptr) {
-				return false;
-			}
-
+		static bool check_object_header_type(JSContext* ctx, JSValueConst val, const object_header_t* hdr) noexcept {
 			const void* target_hash = reinterpret_cast<const void*>(get_hash<remove_cvref_t<type_t>>());
 			if (hdr->type_hash == target_hash) {
 				return true;
@@ -2807,12 +2884,18 @@ namespace iris {
 			if constexpr (std::is_final_v<remove_cvref_t<type_t>>) {
 				return false;
 			} else {
+				if (hdr->base_hash == target_hash) {
+					return true;
+				}
+				JSClassID ctor_cid = hdr->ctor_class_id;
 				JSValue proto = JS_GetPrototype(ctx, val);
 				while (JS_IsObject(proto)) {
 					JSValue ctor = JS_GetPropertyStr(ctx, proto, "constructor");
 					if (JS_IsObject(ctor)) {
-						ctor_data_t* cd = get_ctor_data(ctx, ctor);
-						if (cd != nullptr && cd->type_hash == target_hash) {
+						ctor_data_t* cd = (ctor_cid != JS_INVALID_CLASS_ID)
+							? static_cast<ctor_data_t*>(JS_GetOpaque(ctor, ctor_cid))
+							: get_ctor_data(ctx, ctor);
+						if (cd != nullptr && cd->magic == ctor_data_t::magic_value && cd->type_hash == target_hash) {
 							JS_FreeValue(ctx, ctor);
 							JS_FreeValue(ctx, proto);
 							return true;
@@ -2830,15 +2913,29 @@ namespace iris {
 		}
 
 		template <typename type_t>
-		static type_t* extract_object_ptr(JSContext* ctx, JSValueConst val) {
-			object_header_t* hdr = get_object_header(ctx, val);
+		static bool check_object_type(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) noexcept {
+			object_header_t* hdr = get_object_header_fast(ctx, val, known_cid);
 			if (hdr == nullptr) {
-				return nullptr;
+				return false;
 			}
+			return check_object_header_type<type_t>(ctx, val, hdr);
+		}
+
+		template <typename type_t>
+		static type_t* extract_object_ptr_from_header(JSContext* ctx, JSValueConst val, object_header_t* hdr) {
 			if (hdr->vtable != nullptr && hdr->vtable->extract != nullptr) {
 				return static_cast<type_t*>(hdr->vtable->extract(ctx, val, hdr));
 			}
 			return hdr->is_view ? *static_cast<type_t**>(hdr->instance) : static_cast<type_t*>(hdr->instance);
+		}
+
+		template <typename type_t>
+		static type_t* extract_object_ptr(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) {
+			object_header_t* hdr = get_object_header_fast(ctx, val, known_cid);
+			if (hdr == nullptr) {
+				return nullptr;
+			}
+			return extract_object_ptr_from_header<type_t>(ctx, val, hdr);
 		}
 
 		// --- Key / Atom conversion helpers ---
@@ -2956,14 +3053,14 @@ namespace iris {
 		template <typename type_t>
 		struct arg_holder_t {
 			type_t value;
-			arg_holder_t(JSContext* ctx, JSValueConst val) : value(get_variable<type_t, true>(ctx, val)) {}
+			arg_holder_t(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) : value(get_variable<type_t, true>(ctx, val, known_cid)) {}
 			type_t&& get() noexcept { return std::move(value); }
 		};
 
 		template <typename type_t>
 		struct arg_holder_t<type_t&> {
 			type_t& value;
-			arg_holder_t(JSContext* ctx, JSValueConst val) : value(get_variable<type_t&, true>(ctx, val)) {}
+			arg_holder_t(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) : value(get_variable<type_t&, true>(ctx, val, known_cid)) {}
 			type_t& get() noexcept { return value; }
 		};
 
@@ -2973,7 +3070,7 @@ namespace iris {
 			const char* ptr = nullptr;
 			size_t len = 0;
 
-			arg_holder_t(JSContext* c, JSValueConst val) noexcept : ctx(c) {
+			arg_holder_t(JSContext* c, JSValueConst val, JSClassID = JS_INVALID_CLASS_ID) noexcept : ctx(c) {
 				if (JS_IsString(val)) {
 					ptr = JS_ToCStringLen(ctx, &len, val);
 				}
@@ -2998,7 +3095,7 @@ namespace iris {
 			JSContext* ctx = nullptr;
 			const char* ptr = nullptr;
 
-			arg_holder_t(JSContext* c, JSValueConst val) noexcept : ctx(c) {
+			arg_holder_t(JSContext* c, JSValueConst val, JSClassID = JS_INVALID_CLASS_ID) noexcept : ctx(c) {
 				if (JS_IsString(val)) {
 					ptr = JS_ToCString(ctx, val);
 				}
@@ -3036,7 +3133,7 @@ namespace iris {
 		}
 
 		template <typename type_t, bool skip_checks = false>
-		static type_t get_variable(JSContext* ctx, JSValueConst val) {
+		static type_t get_variable(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) {
 			using value_t = remove_cvref_t<type_t>;
 
 			if constexpr (iris_quickjs_traits_t<value_t>::value) {
@@ -3048,7 +3145,7 @@ namespace iris {
 			} else if constexpr (std::is_base_of_v<ref_t, value_t>) {
 				using internal_type_t = typename value_t::internal_type_t;
 				if constexpr (!std::is_void_v<internal_type_t>) {
-					auto internal_value = get_variable<internal_type_t, skip_checks>(ctx, val);
+					auto internal_value = get_variable<internal_type_t, skip_checks>(ctx, val, known_cid);
 					return value_t(JS_DupValue(ctx, val), std::move(internal_value)
 #if IRIS_DEBUG
 						, JS_GetRuntime(ctx)
@@ -3062,7 +3159,7 @@ namespace iris {
 					);
 				}
 			} else if constexpr (is_shared_ref_t<value_t>::value) {
-				return value_t(get_variable<typename value_t::internal_type_t, skip_checks>(ctx, val));
+				return value_t(get_variable<typename value_t::internal_type_t, skip_checks>(ctx, val, known_cid));
 			} else if constexpr (std::is_same_v<value_t, bytes_view_t>) {
 				size_t len = 0;
 				uint8_t* data = JS_GetArrayBuffer(ctx, &len, val);
@@ -3178,17 +3275,17 @@ namespace iris {
 			} else if constexpr (std::is_pointer_v<value_t>) {
 				using target_t = remove_cvref_t<std::remove_pointer_t<value_t>>;
 				if constexpr (!skip_checks) {
-					if (!check_object_type<target_t>(ctx, val)) {
+					if (!check_object_type<target_t>(ctx, val, known_cid)) {
 						return nullptr;
 					}
 				}
-				return extract_object_ptr<target_t>(ctx, val);
+				return extract_object_ptr<target_t>(ctx, val, known_cid);
 			} else if constexpr (std::is_base_of_v<required_base_t, value_t>) {
-				return get_variable<typename value_t::required_type_t, true>(ctx, val);
+				return get_variable<typename value_t::required_type_t, true>(ctx, val, known_cid);
 			} else if constexpr (std::is_reference_v<type_t> && !std::is_rvalue_reference_v<type_t>) {
-				return *get_variable<std::remove_reference_t<type_t>*, skip_checks>(ctx, val);
+				return *get_variable<std::remove_reference_t<type_t>*, skip_checks>(ctx, val, known_cid);
 			} else if constexpr (has_js_registar<value_t>::value) {
-				return std::move(*get_variable<value_t*, skip_checks>(ctx, val));
+				return std::move(*get_variable<value_t*, skip_checks>(ctx, val, known_cid));
 			} else {
 				return iris_quickjs_traits_t<value_t>::type::js_to_cpp(iris_quickjs_t(ctx), val);
 			}
@@ -3346,7 +3443,7 @@ namespace iris {
 
 		// --- Parameter validation ---
 		template <typename type_t>
-		static bool check_single_parameter(JSContext* ctx, JSValueConst val, bool is_missing) {
+		static bool check_single_parameter(JSContext* ctx, JSValueConst val, bool is_missing, JSClassID known_cid = JS_INVALID_CLASS_ID) {
 			using value_t = remove_cvref_t<type_t>;
 
 			if constexpr (iris_quickjs_traits_t<value_t>::value) {
@@ -3359,11 +3456,11 @@ namespace iris {
 			} else if constexpr (std::is_base_of_v<ref_t, value_t>) {
 				using internal_type_t = typename value_t::internal_type_t;
 				if constexpr (!std::is_void_v<internal_type_t>) {
-					return check_single_parameter<internal_type_t>(ctx, val, is_missing);
+					return check_single_parameter<internal_type_t>(ctx, val, is_missing, known_cid);
 				}
 				return true;
 			} else if constexpr (is_shared_ref_t<value_t>::value) {
-				return check_single_parameter<typename value_t::internal_type_t>(ctx, val, is_missing);
+				return check_single_parameter<typename value_t::internal_type_t>(ctx, val, is_missing, known_cid);
 			} else if constexpr (std::is_same_v<value_t, bytes_view_t>) {
 				return JS_IsArrayBuffer(val) || JS_GetTypedArrayType(val) >= 0;
 			} else if constexpr (std::is_same_v<value_t, bool>) {
@@ -3381,11 +3478,12 @@ namespace iris {
 				if (is_missing || JS_IsUndefined(val) || JS_IsNull(val)) {
 					return true;
 				}
-				if (!check_object_type<internal_type_t>(ctx, val)) {
+				object_header_t* hdr = get_object_header_fast(ctx, val, known_cid);
+				if (hdr == nullptr || !check_object_header_type<internal_type_t>(ctx, val, hdr)) {
 					return false;
 				}
 				if constexpr (has_js_check<internal_type_t>::value) {
-					value_t ptr = extract_object_ptr<internal_type_t>(ctx, val);
+					value_t ptr = extract_object_ptr_from_header<internal_type_t>(ctx, val, hdr);
 					if (ptr != nullptr && !iris_quickjs_traits_t<internal_type_t>::type::js_check(iris_quickjs_t(ctx), val, ptr)) {
 						return false;
 					}
@@ -3396,30 +3494,45 @@ namespace iris {
 				if (is_missing || JS_IsUndefined(val) || JS_IsNull(val)) {
 					return false;
 				}
-				if (!check_single_parameter<req_t>(ctx, val, false)) {
-					return false;
-				}
 				if constexpr (std::is_pointer_v<req_t>) {
-					return extract_object_ptr<remove_cvref_t<std::remove_pointer_t<req_t>>>(ctx, val) != nullptr;
-				} else if constexpr (is_shared_ref_t<req_t>::value) {
-					return extract_object_ptr<remove_cvref_t<std::remove_pointer_t<typename req_t::internal_type_t>>>(ctx, val) != nullptr;
-				} else if constexpr (std::is_base_of_v<ref_t, req_t>) {
-					using inner_t = typename req_t::internal_type_t;
-					if constexpr (std::is_pointer_v<inner_t>) {
-						return extract_object_ptr<remove_cvref_t<std::remove_pointer_t<inner_t>>>(ctx, val) != nullptr;
+					using inner_t = remove_cvref_t<std::remove_pointer_t<req_t>>;
+					object_header_t* hdr = get_object_header_fast(ctx, val, known_cid);
+					if (hdr == nullptr || !check_object_header_type<inner_t>(ctx, val, hdr)) {
+						return false;
+					}
+					inner_t* ptr = extract_object_ptr_from_header<inner_t>(ctx, val, hdr);
+					if (ptr == nullptr) {
+						return false;
+					}
+					if constexpr (has_js_check<inner_t>::value) {
+						if (!iris_quickjs_traits_t<inner_t>::type::js_check(iris_quickjs_t(ctx), val, ptr)) {
+							return false;
+						}
+					}
+					return true;
+				} else {
+					if (!check_single_parameter<req_t>(ctx, val, false, known_cid)) {
+						return false;
+					}
+					if constexpr (is_shared_ref_t<req_t>::value) {
+						return extract_object_ptr<remove_cvref_t<std::remove_pointer_t<typename req_t::internal_type_t>>>(ctx, val, known_cid) != nullptr;
+					} else if constexpr (std::is_base_of_v<ref_t, req_t>) {
+						using inner_t = typename req_t::internal_type_t;
+						if constexpr (std::is_pointer_v<inner_t>) {
+							return extract_object_ptr<remove_cvref_t<std::remove_pointer_t<inner_t>>>(ctx, val, known_cid) != nullptr;
+						}
+						return true;
 					}
 					return true;
 				}
-				return true;
 			} else if constexpr (std::is_reference_v<type_t> && !std::is_rvalue_reference_v<type_t>) {
-				return check_single_parameter<required_t<std::remove_reference_t<type_t>*>>(ctx, val, is_missing);
+				return check_single_parameter<required_t<std::remove_reference_t<type_t>*>>(ctx, val, is_missing, known_cid);
 			} else if constexpr (has_js_registar<value_t>::value) {
-				// registered types passed by value / T&& must be owned JS objects (never views)
-				if (!check_single_parameter<required_t<value_t*>>(ctx, val, is_missing)) {
+				object_header_t* hdr = get_object_header_fast(ctx, val, known_cid);
+				if (hdr == nullptr || hdr->is_view || !check_object_header_type<value_t>(ctx, val, hdr)) {
 					return false;
 				}
-				object_header_t* hdr = get_object_header(ctx, val);
-				return hdr != nullptr && !hdr->is_view;
+				return extract_object_ptr_from_header<value_t>(ctx, val, hdr) != nullptr;
 			} else {
 				if constexpr (has_js_check<value_t>::value) {
 					return iris_quickjs_traits_t<value_t>::type::js_check(iris_quickjs_t(ctx), val, nullptr);
@@ -3446,18 +3559,18 @@ namespace iris {
 		}
 
 		template <typename first_t, typename... rest_t>
-		static bool check_call_parameters(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count, bool use_this, int logical_index, bool throw_err) {
+		static bool check_call_parameters(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count, bool use_this, int logical_index, bool throw_err, JSClassID known_cid = JS_INVALID_CLASS_ID) {
 			using val_t = remove_cvref_t<first_t>;
 			if constexpr (std::is_same_v<val_t, iris_quickjs_t>) {
 				if constexpr (sizeof...(rest_t) > 0) {
-					return check_call_parameters<rest_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, logical_index, throw_err);
+					return check_call_parameters<rest_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, logical_index, throw_err, known_cid);
 				}
 				return true;
 			} else if constexpr (std::is_same_v<val_t, native_variadic_t>) {
 				return true;
 			} else {
 				auto [slot_val, missing] = resolve_arg_slot(this_val, argc, argv, func_data, env_count, use_this, logical_index);
-				bool ok = check_single_parameter<first_t>(ctx, slot_val, missing);
+				bool ok = check_single_parameter<first_t>(ctx, slot_val, missing, known_cid);
 				if (!ok) {
 					if (throw_err) {
 						throw_type_error(ctx, "error.parameter", "Required parameter %d of type %s is invalid or missing.\n", logical_index, get_js_name<first_t>());
@@ -3465,7 +3578,7 @@ namespace iris {
 					return false;
 				}
 				if constexpr (sizeof...(rest_t) > 0) {
-					return check_call_parameters<rest_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, logical_index + 1, throw_err);
+					return check_call_parameters<rest_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, logical_index + 1, throw_err, known_cid);
 				}
 				return true;
 			}
@@ -3483,22 +3596,22 @@ namespace iris {
 
 		// --- Synchronous C++ invocation ---
 		template <typename function_t, int index, typename return_t, typename tuple_t, typename... params_t>
-		static JSValue function_invoke(JSContext* ctx, const function_t& function, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count, bool use_this, int logical_index, params_t&&... params) {
+		static JSValue function_invoke(JSContext* ctx, const function_t& function, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count, bool use_this, int logical_index, JSClassID known_cid, params_t&&... params) {
 			if constexpr (index < std::tuple_size_v<tuple_t>) {
 				using arg_t = std::tuple_element_t<index, tuple_t>;
 				if constexpr (std::is_same_v<iris_quickjs_t, remove_cvref_t<arg_t>>) {
-					return function_invoke<function_t, index + 1, return_t, tuple_t>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, logical_index, std::forward<params_t>(params)..., iris_quickjs_t(ctx));
+					return function_invoke<function_t, index + 1, return_t, tuple_t>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, logical_index, known_cid, std::forward<params_t>(params)..., iris_quickjs_t(ctx));
 				} else if constexpr (std::is_same_v<native_variadic_t, remove_cvref_t<arg_t>>) {
 					int non_this_idx = use_this ? (logical_index - 1) : logical_index;
 					int start_idx = non_this_idx > env_count ? (non_this_idx - env_count) : 0;
 					int remain = argc > start_idx ? (argc - start_idx) : 0;
 					native_variadic_t var(remain, remain > 0 ? (argv + start_idx) : nullptr);
-					return function_invoke<function_t, index + 1, return_t, tuple_t>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, logical_index + 1, std::forward<params_t>(params)..., std::move(var));
+					return function_invoke<function_t, index + 1, return_t, tuple_t>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, logical_index + 1, known_cid, std::forward<params_t>(params)..., std::move(var));
 				} else {
 					auto [slot_val, missing] = resolve_arg_slot(this_val, argc, argv, func_data, env_count, use_this, logical_index);
 					(void)missing;
-					arg_holder_t<arg_t> holder(ctx, slot_val);
-					return function_invoke<function_t, index + 1, return_t, tuple_t>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, logical_index + 1, std::forward<params_t>(params)..., holder.get());
+					arg_holder_t<arg_t> holder(ctx, slot_val, known_cid);
+					return function_invoke<function_t, index + 1, return_t, tuple_t>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, logical_index + 1, known_cid, std::forward<params_t>(params)..., holder.get());
 				}
 			} else {
 				IRIS_PROFILE_SCOPE(__FUNCTION__);
@@ -3524,13 +3637,13 @@ namespace iris {
 		}
 
 		template <typename function_t, bool use_this, typename return_t, typename... args_t>
-		static JSValue function_proxy_dispatch(JSContext* ctx, const function_t& function, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count) {
+		static JSValue function_proxy_dispatch(JSContext* ctx, const function_t& function, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count, JSClassID known_cid = JS_INVALID_CLASS_ID) {
 			if constexpr (sizeof...(args_t) > 0) {
-				if (!check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, false)) {
+				if (!check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, false, known_cid)) {
 					if (func_data != nullptr && JS_IsFunction(ctx, func_data[0])) {
 						return JS_Call(ctx, func_data[0], this_val, argc, argv);
 					}
-					check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, true);
+					check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, true, known_cid);
 					return JS_EXCEPTION;
 				}
 			}
@@ -3538,16 +3651,16 @@ namespace iris {
 			if constexpr (use_this) {
 				using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
 				if constexpr (has_js_method_begin<this_type>::value) {
-					this_type::js_method_begin(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val), false);
+					this_type::js_method_begin(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val, known_cid), false);
 				}
 			}
 
-			JSValue ret = function_invoke<function_t, 0, return_t, std::tuple<cast_arg_type_t<args_t>...>>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, 0);
+			JSValue ret = function_invoke<function_t, 0, return_t, std::tuple<cast_arg_type_t<args_t>...>>(ctx, function, this_val, argc, argv, func_data, env_count, use_this, 0, known_cid);
 
 			if constexpr (use_this) {
 				using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
 				if constexpr (has_js_method_end<this_type>::value) {
-					this_type::js_method_end(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val), false);
+					this_type::js_method_end(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val, known_cid), false);
 				}
 			}
 
@@ -3688,13 +3801,13 @@ namespace iris {
 		}
 
 		template <typename function_t, bool use_this, typename coroutine_t, typename... args_t>
-		static JSValue function_coroutine_proxy_dispatch(JSContext* ctx, const function_t& function, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count) {
+		static JSValue function_coroutine_proxy_dispatch(JSContext* ctx, const function_t& function, JSValueConst this_val, int argc, JSValueConst* argv, JSValueConst* func_data, int env_count, JSClassID known_cid = JS_INVALID_CLASS_ID) {
 			if constexpr (sizeof...(args_t) > 0) {
-				if (!check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, false)) {
+				if (!check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, false, known_cid)) {
 					if (func_data != nullptr && JS_IsFunction(ctx, func_data[0])) {
 						return JS_Call(ctx, func_data[0], this_val, argc, argv);
 					}
-					check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, true);
+					check_call_parameters<args_t...>(ctx, this_val, argc, argv, func_data, env_count, use_this, 0, true, known_cid);
 					return JS_EXCEPTION;
 				}
 			}
@@ -3702,7 +3815,7 @@ namespace iris {
 			if constexpr (use_this) {
 				using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<args_t...>>>::required_type_t>;
 				if constexpr (has_js_method_begin<this_type>::value) {
-					this_type::js_method_begin(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val), true);
+					this_type::js_method_begin(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val, known_cid), true);
 				}
 			}
 
@@ -3721,11 +3834,11 @@ namespace iris {
 
 		template <auto function, typename return_t, int env_count, bool use_this, typename... args_t>
 		static JSValue function_data_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
-			(void)magic;
+			JSClassID known_cid = static_cast<JSClassID>(magic);
 			if constexpr (iris_is_coroutine<return_t>::value) {
-				return function_coroutine_proxy_dispatch<decltype(function), use_this, return_t, args_t...>(ctx, function, this_val, argc, argv, func_data, env_count);
+				return function_coroutine_proxy_dispatch<decltype(function), use_this, return_t, args_t...>(ctx, function, this_val, argc, argv, func_data, env_count, known_cid);
 			} else {
-				return function_proxy_dispatch<decltype(function), use_this, return_t, args_t...>(ctx, function, this_val, argc, argv, func_data, env_count);
+				return function_proxy_dispatch<decltype(function), use_this, return_t, args_t...>(ctx, function, this_val, argc, argv, func_data, env_count, known_cid);
 			}
 		}
 
@@ -3739,6 +3852,7 @@ namespace iris {
 				}
 			}
 
+			registry_t* reg = get_registry(ctx);
 			constexpr int data_len = 1 + static_cast<int>(sizeof...(envs_t));
 			JSValue data[data_len];
 			data[0] = JS_DupValue(ctx, prev_overload);
@@ -3750,7 +3864,7 @@ namespace iris {
 				&iris_quickjs_t::function_data_proxy<function, return_t, static_cast<int>(sizeof...(envs_t)), use_this, args_t...>,
 				name != nullptr ? name : "",
 				arity > 0 ? arity : 0,
-				0,
+				static_cast<int>(reg->object_class_id),
 				data_len,
 				data);
 
@@ -3819,17 +3933,17 @@ namespace iris {
 			}
 		}
 
-		// --- Functor (lambda) wrapping via JS_NewCClosure / internal object ---
+		// --- Functor (lambda) wrapping via internal boxed object ---
 		template <typename functor_t, typename return_t, int env_count, typename... args_t>
 		static JSValue functor_data_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
-			(void)magic;
+			JSClassID known_cid = static_cast<JSClassID>(magic);
 			// func_data[0] = prev_overload, func_data[1..env_count] = envs, func_data[1 + env_count] = functor holder object
-			functor_t* fn = extract_object_ptr<functor_t>(ctx, func_data[1 + env_count]);
+			functor_t* fn = extract_object_ptr<functor_t>(ctx, func_data[1 + env_count], known_cid);
 			IRIS_ASSERT(fn != nullptr);
 			if constexpr (iris_is_coroutine<return_t>::value) {
-				return function_coroutine_proxy_dispatch<functor_t, false, return_t, args_t...>(ctx, *fn, this_val, argc, argv, func_data, env_count);
+				return function_coroutine_proxy_dispatch<functor_t, false, return_t, args_t...>(ctx, *fn, this_val, argc, argv, func_data, env_count, known_cid);
 			} else {
-				return function_proxy_dispatch<functor_t, false, return_t, args_t...>(ctx, *fn, this_val, argc, argv, func_data, env_count);
+				return function_proxy_dispatch<functor_t, false, return_t, args_t...>(ctx, *fn, this_val, argc, argv, func_data, env_count, known_cid);
 			}
 		}
 
@@ -3878,13 +3992,14 @@ namespace iris {
 				return JS_EXCEPTION;
 			}
 
+			registry_t* reg = get_registry(ctx);
 			constexpr int arity = static_cast<int>(sizeof...(args_t)) - env_count;
 			JSValue fn = JS_NewCFunctionData2(
 				ctx,
 				&iris_quickjs_t::functor_data_proxy<val_t, return_t, env_count, args_t...>,
 				name != nullptr ? name : "",
 				arity > 0 ? arity : 0,
-				0,
+				static_cast<int>(reg->object_class_id),
 				data_len,
 				data);
 
@@ -4010,28 +4125,27 @@ namespace iris {
 		template <auto ptr, typename return_t, typename type_t, int env_count, typename... args_t>
 		static JSValue new_object_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
 			(void)this_val;
-			(void)magic;
-			// func_data[0] = ctor, func_data[1..env_count] = envs
+			JSClassID obj_cid = static_cast<JSClassID>(magic);
+			// func_data[0] = ctor, func_data[1] = proto, func_data[2..1+env_count] = envs
+			JSValueConst* env_base = func_data + 1;
 			if constexpr (sizeof...(args_t) > 0) {
-				if (!check_call_parameters<args_t...>(ctx, JS_UNDEFINED, argc, argv, func_data, env_count, false, 0, true)) {
+				if (!check_call_parameters<args_t...>(ctx, JS_UNDEFINED, argc, argv, env_base, env_count, false, 0, true, obj_cid)) {
 					return JS_EXCEPTION;
 				}
 			}
 
 			JSValueConst ctor = func_data[0];
+			JSValueConst proto = func_data[1];
 			if constexpr (!is_shared_ref_t<return_t>::value) {
 				size_t obj_size = sizeof(type_t);
 				if constexpr (has_js_sizeof<type_t>::value) {
-					obj_size = invoke_sizeof_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, 0>(ctx, argc, argv, func_data, env_count);
+					obj_size = invoke_sizeof_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, 0>(ctx, argc, argv, env_base, env_count);
 					if (obj_size < sizeof(type_t)) {
 						return throw_error(ctx, "error.new", "iris_quickjs_t::new_object() -> Size too small for %s.\n", get_js_name<type_t>());
 					}
 				}
 
-				registry_t* reg = get_registry(ctx);
-				JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
 				if (!JS_IsObject(proto)) {
-					JS_FreeValue(ctx, proto);
 					return throw_type_error(ctx, "error.new", "Invalid constructor prototype for %s.\n", get_js_name<type_t>());
 				}
 
@@ -4039,17 +4153,15 @@ namespace iris {
 				size_t header_offset = iris_to_alignment(sizeof(object_header_t), alignment);
 				void* raw = js_malloc(ctx, header_offset + obj_size);
 				if (raw == nullptr) {
-					JS_FreeValue(ctx, proto);
 					return JS_ThrowOutOfMemory(ctx);
 				}
 
 				object_header_t* hdr = new (raw) object_header_t();
 				type_t* p = reinterpret_cast<type_t*>(static_cast<uint8_t*>(raw) + header_offset);
 
-				auto result = invoke_create_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, decltype(ptr), 0>(p, ctx, ptr, argc, argv, func_data, env_count);
+				auto result = invoke_create_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, decltype(ptr), 0>(p, ctx, ptr, argc, argv, env_base, env_count);
 				if (!result) {
 					js_free(ctx, raw);
-					JS_FreeValue(ctx, proto);
 					return throw_error(ctx, "error.new", "Unable to create object of type %s: %s\n", get_js_name<type_t>(), result.message.c_str());
 				}
 				IRIS_ASSERT(result.value() == p);
@@ -4058,9 +4170,14 @@ namespace iris {
 				hdr->vtable = &get_object_vtable<type_t>();
 				hdr->instance = p;
 				hdr->is_view = false;
+				if (ctor_data_t* cd = static_cast<ctor_data_t*>(JS_GetOpaque(ctor, JS_GetClassID(ctor)))) {
+					if (cd->magic == ctor_data_t::magic_value) {
+						hdr->ctor_class_id = cd->ctor_class_id;
+						hdr->base_hash = cd->base_hash;
+					}
+				}
 
-				JSValue obj = JS_NewObjectProtoClass(ctx, proto, reg->object_class_id);
-				JS_FreeValue(ctx, proto);
+				JSValue obj = JS_NewObjectProtoClass(ctx, proto, obj_cid);
 				if (JS_IsException(obj)) {
 					p->~type_t();
 					js_free(ctx, raw);
@@ -4072,7 +4189,7 @@ namespace iris {
 				}
 				return obj;
 			} else {
-				auto result = invoke_create_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, decltype(ptr), 0>(static_cast<type_t*>(nullptr), ctx, ptr, argc, argv, func_data, env_count);
+				auto result = invoke_create_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, decltype(ptr), 0>(static_cast<type_t*>(nullptr), ctx, ptr, argc, argv, env_base, env_count);
 				if (!result) {
 					return throw_error(ctx, "error.new", "Unable to create shared object of type %s.\n", get_js_name<type_t>());
 				}
@@ -4090,10 +4207,12 @@ namespace iris {
 				check_matched_parameters<std::tuple<envs_t...>, std::tuple<std::remove_reference_t<args_t>...>, sizeof...(envs_t)>();
 			}
 
-			constexpr int data_len = 1 + static_cast<int>(sizeof...(envs_t));
+			registry_t* reg = get_registry(ctx);
+			constexpr int data_len = 2 + static_cast<int>(sizeof...(envs_t));
 			JSValue data[data_len];
 			data[0] = JS_DupValue(ctx, current);
-			fill_js_array(ctx, data + 1, std::forward<envs_t>(envs)...);
+			data[1] = JS_GetPropertyStr(ctx, current, "prototype");
+			fill_js_array(ctx, data + 2, std::forward<envs_t>(envs)...);
 
 			constexpr int arity = static_cast<int>(sizeof...(args_t)) - static_cast<int>(sizeof...(envs_t));
 			std::string name = key_to_string(key);
@@ -4102,7 +4221,7 @@ namespace iris {
 				&iris_quickjs_t::new_object_proxy<ptr, return_t, type_t, static_cast<int>(sizeof...(envs_t)), args_t...>,
 				name.c_str(),
 				arity > 0 ? arity : 0,
-				0,
+				static_cast<int>(reg->object_class_id),
 				data_len,
 				data);
 
@@ -4185,12 +4304,13 @@ namespace iris {
 			std::remove_reference_t<std::tuple_element_t<0, typename functor_property_traits_t<decltype(&functor_t::operator ())>::args_tuple>>>;
 
 		template <typename owner_t>
-		static owner_t* check_property_owner(JSContext* ctx, JSValueConst this_val) {
-			if (!check_object_type<owner_t>(ctx, this_val)) {
+		static owner_t* check_property_owner(JSContext* ctx, JSValueConst this_val, JSClassID known_cid = JS_INVALID_CLASS_ID) {
+			object_header_t* hdr = get_object_header_fast(ctx, this_val, known_cid);
+			if (hdr == nullptr || !check_object_header_type<owner_t>(ctx, this_val, hdr)) {
 				throw_type_error(ctx, "error.parameter", "Property owner must be an instance of %s.\n", get_js_name<owner_t>());
 				return nullptr;
 			}
-			owner_t* obj = extract_object_ptr<owner_t>(ctx, this_val);
+			owner_t* obj = extract_object_ptr_from_header<owner_t>(ctx, this_val, hdr);
 			if (obj == nullptr) {
 				throw_type_error(ctx, "error.parameter", "Property owner of type %s is null or expired.\n", get_js_name<owner_t>());
 				return nullptr;
@@ -4205,10 +4325,8 @@ namespace iris {
 		}
 
 		template <auto prop, typename owner_t, typename prop_type_t = decltype(prop)>
-		static JSValue property_get_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-			(void)argc;
-			(void)argv;
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+		static JSValue property_get_proxy(JSContext* ctx, JSValueConst this_val, int magic) {
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, static_cast<JSClassID>(magic));
 			if (obj == nullptr) {
 				return JS_EXCEPTION;
 			}
@@ -4216,37 +4334,35 @@ namespace iris {
 		}
 
 		template <auto prop, typename owner_t, typename prop_type_t = decltype(prop)>
-		static JSValue property_set_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+		static JSValue property_set_proxy(JSContext* ctx, JSValueConst this_val, JSValueConst val, int magic) {
+			JSClassID obj_cid = static_cast<JSClassID>(magic);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, obj_cid);
 			if (obj == nullptr) {
 				return JS_EXCEPTION;
 			}
 			using field_t = std::remove_reference_t<decltype(obj->*prop)>;
 			if constexpr (std::is_const_v<field_t>) {
-				(void)argc;
-				(void)argv;
+				(void)val;
 				return throw_type_error(ctx, "error.exec", "Cannot modify const member of type %s.\n", get_js_name<owner_t>());
 			} else {
-				if (argc < 1 || !check_single_parameter<field_t>(ctx, argv[0], false)) {
+				if (!check_single_parameter<field_t>(ctx, val, false, obj_cid)) {
 					return throw_type_error(ctx, "error.parameter", "Invalid value for property of type %s.\n", get_js_name<field_t>());
 				}
-				arg_holder_t<cast_arg_type_t<field_t>> holder(ctx, argv[0]);
+				arg_holder_t<cast_arg_type_t<field_t>> holder(ctx, val, obj_cid);
 				obj->*prop = holder.get();
 				return JS_UNDEFINED;
 			}
 		}
 
 		template <auto getter, typename subtype_t, typename getter_type_t = decltype(getter)>
-		static JSValue property_custom_get_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-			(void)argc;
-			(void)argv;
+		static JSValue property_custom_get_proxy(JSContext* ctx, JSValueConst this_val, int magic) {
 			using traits_t = member_callable_traits_t<decltype(getter)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			static_assert(!std::is_void_v<typename traits_t::result>, "A property getter must not return void.");
 			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value, "Property getters returning optional_result_t are not supported.");
 			static_assert(traits_t::arg_count == 0, "A property getter must take no arguments besides the owner.");
 
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, static_cast<JSClassID>(magic));
 			if (obj == nullptr) {
 				return JS_EXCEPTION;
 			}
@@ -4258,21 +4374,22 @@ namespace iris {
 		}
 
 		template <auto setter, typename subtype_t, typename setter_type_t = decltype(setter)>
-		static JSValue property_custom_set_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+		static JSValue property_custom_set_proxy(JSContext* ctx, JSValueConst this_val, JSValueConst val, int magic) {
 			using traits_t = member_callable_traits_t<decltype(setter)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			static_assert(!is_optional_result<remove_cvref_t<typename traits_t::result>>::value, "Property setters returning optional_result_t are not supported.");
 			static_assert(traits_t::arg_count == 1, "A property setter must take exactly one value argument besides the owner.");
 
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+			JSClassID obj_cid = static_cast<JSClassID>(magic);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, obj_cid);
 			if (obj == nullptr) {
 				return JS_EXCEPTION;
 			}
 			using param_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
-			if (argc < 1 || !check_single_parameter<param_t>(ctx, argv[0], false)) {
+			if (!check_single_parameter<param_t>(ctx, val, false, obj_cid)) {
 				return throw_type_error(ctx, "error.parameter", "Invalid value for property of type %s.\n", get_js_name<param_t>());
 			}
-			arg_holder_t<cast_arg_type_t<param_t>> holder(ctx, argv[0]);
+			arg_holder_t<cast_arg_type_t<param_t>> holder(ctx, val, obj_cid);
 			if constexpr (std::is_member_function_pointer_v<decltype(setter)>) {
 				(obj->*setter)(holder.get());
 			} else {
@@ -4289,9 +4406,9 @@ namespace iris {
 		static JSValue property_functor_get_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
 			(void)argc;
 			(void)argv;
-			(void)magic;
-			getter_t* functor = extract_object_ptr<getter_t>(ctx, func_data[0]);
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+			JSClassID obj_cid = static_cast<JSClassID>(magic);
+			getter_t* functor = extract_object_ptr<getter_t>(ctx, func_data[0], obj_cid);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, obj_cid);
 			if (functor == nullptr || obj == nullptr) {
 				return JS_EXCEPTION;
 			}
@@ -4306,19 +4423,19 @@ namespace iris {
 
 		template <typename owner_t, typename setter_t>
 		static JSValue property_functor_set_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValueConst* func_data) {
-			(void)magic;
-			setter_t* functor = extract_object_ptr<setter_t>(ctx, func_data[0]);
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+			JSClassID obj_cid = static_cast<JSClassID>(magic);
+			setter_t* functor = extract_object_ptr<setter_t>(ctx, func_data[0], obj_cid);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, obj_cid);
 			if (functor == nullptr || obj == nullptr) {
 				return JS_EXCEPTION;
 			}
 			using traits_t = functor_property_traits_t<decltype(&setter_t::operator ())>;
 			using first_t = std::tuple_element_t<0, typename traits_t::args_tuple>;
 			using param_t = std::tuple_element_t<1, typename traits_t::args_tuple>;
-			if (argc < 1 || !check_single_parameter<param_t>(ctx, argv[0], false)) {
+			if (argc < 1 || !check_single_parameter<param_t>(ctx, argv[0], false, obj_cid)) {
 				return throw_type_error(ctx, "error.parameter", "Invalid value for property of type %s.\n", get_js_name<param_t>());
 			}
-			arg_holder_t<cast_arg_type_t<param_t>> holder(ctx, argv[0]);
+			arg_holder_t<cast_arg_type_t<param_t>> holder(ctx, argv[0], obj_cid);
 			if constexpr (std::is_pointer_v<first_t>) {
 				(*functor)(obj, holder.get());
 			} else {
@@ -4339,11 +4456,12 @@ namespace iris {
 			auto guard = write_fence();
 			JSContext* ctx = context;
 			IRIS_ASSERT(JS_IsObject(current));
+			registry_t* reg = get_registry(ctx);
 			JSValue target = resolve_member_target(ctx, current);
 			JSAtom atom = to_atom(ctx, std::forward<key_t>(key));
 			if (atom != JS_ATOM_NULL) {
 				JSValue gbox = make_functor_box(ctx, std::forward<getter_t>(getter));
-				JSValue gfn = JS_NewCFunctionData2(ctx, &iris_quickjs_t::property_functor_get_proxy<owner_t, getter_value_t>, "get", 0, 0, 1, &gbox);
+				JSValue gfn = JS_NewCFunctionData2(ctx, &iris_quickjs_t::property_functor_get_proxy<owner_t, getter_value_t>, "get", 0, static_cast<int>(reg->object_class_id), 1, &gbox);
 				JS_FreeValue(ctx, gbox);
 
 				JSValue sfn = JS_UNDEFINED;
@@ -4354,7 +4472,7 @@ namespace iris {
 					using setter_traits_t = functor_property_traits_t<decltype(&setter_value_t::operator ())>;
 					static_assert(setter_traits_t::arg_count == 2, "A property setter functor must take owner and value.");
 					JSValue sbox = make_functor_box(ctx, std::forward<setter_t>(setter)...);
-					sfn = JS_NewCFunctionData2(ctx, &iris_quickjs_t::property_functor_set_proxy<functor_property_owner_t<setter_value_t>, setter_value_t>, "set", 1, 0, 1, &sbox);
+					sfn = JS_NewCFunctionData2(ctx, &iris_quickjs_t::property_functor_set_proxy<functor_property_owner_t<setter_value_t>, setter_value_t>, "set", 1, static_cast<int>(reg->object_class_id), 1, &sbox);
 					JS_FreeValue(ctx, sbox);
 				} else {
 					sfn = JS_NewCFunction2(ctx, &iris_quickjs_t::property_readonly_set_proxy, "set", 1, JS_CFUNC_generic, 0);
@@ -4406,47 +4524,61 @@ namespace iris {
 				}
 			}
 
-			static proxy_view_t* get_self(JSContext* ctx, JSValueConst val) {
-				if (!check_object_type<proxy_view_t>(ctx, val)) {
+			// Fast O(1) extractor for exotic callbacks where QuickJS guarantees `obj` has our exotic_class_id
+			static proxy_view_t* get_self_exotic(JSValueConst obj) noexcept {
+				object_header_t* hdr = get_exotic_header_direct(obj);
+				if (hdr == nullptr || hdr->type_hash != reinterpret_cast<const void*>(get_hash<proxy_view_t>())) {
 					return nullptr;
 				}
-				return extract_object_ptr<proxy_view_t>(ctx, val);
+				return static_cast<proxy_view_t*>(hdr->instance);
+			}
+
+			static proxy_view_t* get_self(JSContext* ctx, JSValueConst val) {
+				object_header_t* hdr = get_object_header(ctx, val);
+				if (hdr == nullptr || hdr->type_hash != reinterpret_cast<const void*>(get_hash<proxy_view_t>())) {
+					return nullptr;
+				}
+				return static_cast<proxy_view_t*>(hdr->instance);
 			}
 
 			static JSValue self_error(JSContext* ctx) {
 				return throw_type_error(ctx, "error.parameter", "Expected a proxy of %s.\n", get_js_name<proxy_view_t>());
 			}
 
-			static bool parse_int_atom(JSContext* ctx, JSAtom atom, int64_t& out) {
-				const char* s = JS_AtomToCString(ctx, atom);
+			static bool parse_int_cstr(const char* s, int64_t& out) noexcept {
 				if (s == nullptr || s[0] == '\0') {
-					if (s != nullptr) {
-						JS_FreeCString(ctx, s);
-					}
+					return false;
+				}
+				if (s[0] != '-' && (s[0] < '0' || s[0] > '9')) {
 					return false;
 				}
 				char* end = nullptr;
-				// Reject leading whitespace so only canonical integer keys match
-				if (s[0] != '-' && (s[0] < '0' || s[0] > '9')) {
-					JS_FreeCString(ctx, s);
-					return false;
-				}
 				long long v = std::strtoll(s, &end, 10);
-				bool ok = (end != s && *end == '\0');
-				JS_FreeCString(ctx, s);
-				if (ok) {
+				if (end != s && *end == '\0') {
 					out = static_cast<int64_t>(v);
+					return true;
 				}
-				return ok;
+				return false;
 			}
 
-			static bool is_length_atom(JSContext* ctx, JSAtom atom) {
-				const char* s = JS_AtomToCString(ctx, atom);
-				bool match = (s != nullptr && std::strcmp(s, "length") == 0);
+			// Fast path: non-negative array-index atoms convert to JS_TAG_INT without any string allocation.
+			static bool parse_int_atom(JSContext* ctx, JSAtom atom, int64_t& out) {
+				JSValue kv = JS_AtomToValue(ctx, atom);
+				if (JS_VALUE_GET_TAG(kv) == JS_TAG_INT) {
+					out = static_cast<int64_t>(JS_VALUE_GET_INT(kv));
+					return true;
+				}
+				if (!JS_IsString(kv)) {
+					JS_FreeValue(ctx, kv);
+					return false;
+				}
+				const char* s = JS_ToCString(ctx, kv);
+				bool ok = parse_int_cstr(s, out);
 				if (s != nullptr) {
 					JS_FreeCString(ctx, s);
 				}
-				return match;
+				JS_FreeValue(ctx, kv);
+				return ok;
 			}
 
 			static JSValue get_from_proto(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValueConst receiver) {
@@ -4455,7 +4587,6 @@ namespace iris {
 					JS_FreeValue(ctx, proto);
 					return JS_UNDEFINED;
 				}
-				// Use JS_GetProperty on proto (works for methods & prototype properties)
 				(void)receiver;
 				JSValue ret = JS_GetProperty(ctx, proto, atom);
 				JS_FreeValue(ctx, proto);
@@ -4464,23 +4595,41 @@ namespace iris {
 
 			// --- JSClassExoticMethods ---
 			static int exotic_get_own_property(JSContext* ctx, JSPropertyDescriptor* desc, JSValueConst obj, JSAtom prop) {
-				proxy_view_t* self = get_self(ctx, obj);
+				proxy_view_t* self = get_self_exotic(obj);
 				if (self == nullptr) {
 					return 0;
 				}
 
 				if constexpr (sequence_view) {
-					if (is_length_atom(ctx, prop)) {
-						if (desc != nullptr) {
-							desc->flags = JS_PROP_CONFIGURABLE;
-							desc->value = JS_NewInt64(ctx, static_cast<int64_t>(self->ptr->size()));
-							desc->getter = JS_UNDEFINED;
-							desc->setter = JS_UNDEFINED;
-						}
-						return 1;
-					}
+					JSValue kv = JS_AtomToValue(ctx, prop);
 					int64_t idx = 0;
-					if (parse_int_atom(ctx, prop, idx)) {
+					bool is_idx = false;
+					if (JS_VALUE_GET_TAG(kv) == JS_TAG_INT) {
+						idx = static_cast<int64_t>(JS_VALUE_GET_INT(kv));
+						is_idx = true;
+					} else if (JS_IsString(kv)) {
+						const char* s = JS_ToCString(ctx, kv);
+						if (s != nullptr) {
+							if (std::strcmp(s, "length") == 0) {
+								JS_FreeCString(ctx, s);
+								JS_FreeValue(ctx, kv);
+								if (desc != nullptr) {
+									desc->flags = JS_PROP_CONFIGURABLE;
+									desc->value = JS_NewInt64(ctx, static_cast<int64_t>(self->ptr->size()));
+									desc->getter = JS_UNDEFINED;
+									desc->setter = JS_UNDEFINED;
+								}
+								return 1;
+							}
+							is_idx = parse_int_cstr(s, idx);
+							JS_FreeCString(ctx, s);
+						}
+						JS_FreeValue(ctx, kv);
+					} else {
+						JS_FreeValue(ctx, kv);
+					}
+
+					if (is_idx) {
 						int64_t sz = static_cast<int64_t>(self->ptr->size());
 						if (idx < 0) {
 							idx += sz;
@@ -4503,49 +4652,74 @@ namespace iris {
 						JS_FreeValue(ctx, kv);
 						return 0;
 					}
-					bool key_ok = check_single_parameter<key_t>(ctx, kv, false);
-					if (!key_ok) {
-						// For integer-keyed maps, JS property keys are always strings (e.g. "42")
-						if constexpr (std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) {
-							int64_t parsed = 0;
-							if (parse_int_atom(ctx, prop, parsed)) {
-								JS_FreeValue(ctx, kv);
-								auto it = self->ptr->find(static_cast<key_t>(parsed));
-								if (it == self->ptr->end()) {
-									return 0;
-								}
-								if (desc != nullptr) {
-									desc->flags = JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE | (!const_view ? JS_PROP_WRITABLE : 0);
-									desc->value = make_js_variable(ctx, it->second);
-									desc->getter = JS_UNDEFINED;
-									desc->setter = JS_UNDEFINED;
-								}
-								return 1;
-							}
+					if constexpr (std::is_same_v<key_t, std::string>) {
+						if (!JS_IsString(kv)) {
+							JS_FreeValue(ctx, kv);
+							return 0;
 						}
+						size_t len = 0;
+						const char* s = JS_ToCStringLen(ctx, &len, kv);
 						JS_FreeValue(ctx, kv);
-						return 0;
+						if (s == nullptr) {
+							return 0;
+						}
+						std::string key(s, len);
+						JS_FreeCString(ctx, s);
+						auto it = self->ptr->find(key);
+						if (it == self->ptr->end()) {
+							return 0;
+						}
+						if (desc != nullptr) {
+							desc->flags = JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE | (!const_view ? JS_PROP_WRITABLE : 0);
+							desc->value = make_js_variable(ctx, it->second);
+							desc->getter = JS_UNDEFINED;
+							desc->setter = JS_UNDEFINED;
+						}
+						return 1;
+					} else {
+						bool key_ok = check_single_parameter<key_t>(ctx, kv, false);
+						if (!key_ok) {
+							if constexpr (std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) {
+								int64_t parsed = 0;
+								if (parse_int_atom(ctx, prop, parsed)) {
+									JS_FreeValue(ctx, kv);
+									auto it = self->ptr->find(static_cast<key_t>(parsed));
+									if (it == self->ptr->end()) {
+										return 0;
+									}
+									if (desc != nullptr) {
+										desc->flags = JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE | (!const_view ? JS_PROP_WRITABLE : 0);
+										desc->value = make_js_variable(ctx, it->second);
+										desc->getter = JS_UNDEFINED;
+										desc->setter = JS_UNDEFINED;
+									}
+									return 1;
+								}
+							}
+							JS_FreeValue(ctx, kv);
+							return 0;
+						}
+						key_t key = get_variable<key_t>(ctx, kv);
+						JS_FreeValue(ctx, kv);
+						auto it = self->ptr->find(key);
+						if (it == self->ptr->end()) {
+							return 0;
+						}
+						if (desc != nullptr) {
+							desc->flags = JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE | (!const_view ? JS_PROP_WRITABLE : 0);
+							desc->value = make_js_variable(ctx, it->second);
+							desc->getter = JS_UNDEFINED;
+							desc->setter = JS_UNDEFINED;
+						}
+						return 1;
 					}
-					key_t key = get_variable<key_t>(ctx, kv);
-					JS_FreeValue(ctx, kv);
-					auto it = self->ptr->find(key);
-					if (it == self->ptr->end()) {
-						return 0;
-					}
-					if (desc != nullptr) {
-						desc->flags = JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE | (!const_view ? JS_PROP_WRITABLE : 0);
-						desc->value = make_js_variable(ctx, it->second);
-						desc->getter = JS_UNDEFINED;
-						desc->setter = JS_UNDEFINED;
-					}
-					return 1;
 				} else {
 					return 0;
 				}
 			}
 
 			static int exotic_get_own_property_names(JSContext* ctx, JSPropertyEnum** ptab, uint32_t* plen, JSValueConst obj) {
-				proxy_view_t* self = get_self(ctx, obj);
+				proxy_view_t* self = get_self_exotic(obj);
 				if (self == nullptr) {
 					*ptab = nullptr;
 					*plen = 0;
@@ -4598,7 +4772,7 @@ namespace iris {
 			}
 
 			static int exotic_delete_property(JSContext* ctx, JSValueConst obj, JSAtom prop) {
-				proxy_view_t* self = get_self(ctx, obj);
+				proxy_view_t* self = get_self_exotic(obj);
 				if (self == nullptr) {
 					return 0;
 				}
@@ -4644,26 +4818,45 @@ namespace iris {
 			}
 
 			static JSValue exotic_get_property(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValueConst receiver) {
-				proxy_view_t* self = get_self(ctx, obj);
+				proxy_view_t* self = get_self_exotic(obj);
 				if (self == nullptr) {
 					return JS_UNDEFINED;
 				}
 
 				if constexpr (sequence_view) {
-					if (is_length_atom(ctx, atom)) {
-						return JS_NewInt64(ctx, static_cast<int64_t>(self->ptr->size()));
-					}
-					int64_t idx = 0;
-					if (parse_int_atom(ctx, atom, idx)) {
-						int64_t sz = static_cast<int64_t>(self->ptr->size());
-						if (idx < 0) {
-							idx += sz;
+					JSValue kv = JS_AtomToValue(ctx, atom);
+					if (JS_VALUE_GET_TAG(kv) == JS_TAG_INT) {
+						int32_t idx = JS_VALUE_GET_INT(kv);
+						if (idx >= 0 && static_cast<size_t>(idx) < self->ptr->size()) {
+							return make_js_variable(ctx, (*self->ptr)[static_cast<size_t>(idx)]);
 						}
-						if (idx < 0 || idx >= sz) {
-							return JS_UNDEFINED;
-						}
-						return make_js_variable(ctx, (*self->ptr)[static_cast<size_t>(idx)]);
+						return JS_UNDEFINED;
 					}
+					if (JS_IsString(kv)) {
+						const char* s = JS_ToCString(ctx, kv);
+						if (s != nullptr) {
+							if (std::strcmp(s, "length") == 0) {
+								JS_FreeCString(ctx, s);
+								JS_FreeValue(ctx, kv);
+								return JS_NewInt64(ctx, static_cast<int64_t>(self->ptr->size()));
+							}
+							int64_t idx = 0;
+							bool is_idx = parse_int_cstr(s, idx);
+							JS_FreeCString(ctx, s);
+							if (is_idx) {
+								JS_FreeValue(ctx, kv);
+								int64_t sz = static_cast<int64_t>(self->ptr->size());
+								if (idx < 0) {
+									idx += sz;
+								}
+								if (idx < 0 || idx >= sz) {
+									return JS_UNDEFINED;
+								}
+								return make_js_variable(ctx, (*self->ptr)[static_cast<size_t>(idx)]);
+							}
+						}
+					}
+					JS_FreeValue(ctx, kv);
 					return get_from_proto(ctx, obj, atom, receiver);
 				} else if constexpr (map_view) {
 					JSPropertyDescriptor desc;
@@ -4679,7 +4872,7 @@ namespace iris {
 			static int exotic_set_property(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValueConst value, JSValueConst receiver, int flags) {
 				(void)receiver;
 				(void)flags;
-				proxy_view_t* self = get_self(ctx, obj);
+				proxy_view_t* self = get_self_exotic(obj);
 				if (self == nullptr) {
 					self_error(ctx);
 					return -1;
@@ -5301,12 +5494,12 @@ namespace iris {
 		}
 
 		template <auto ptr, typename subtype_t, typename ptr_type_t = decltype(ptr)>
-		static JSValue property_proxy_get_proxy(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+		static JSValue property_proxy_get_proxy(JSContext* ctx, JSValueConst this_val, int magic) {
 			using traits_t = member_object_traits_t<decltype(ptr)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			using member_t = typename traits_t::value;
 
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, static_cast<JSClassID>(magic));
 			if (obj == nullptr) {
 				return JS_EXCEPTION;
 			}
@@ -5314,41 +5507,38 @@ namespace iris {
 		}
 
 		template <auto ptr, typename subtype_t, typename ptr_type_t = decltype(ptr)>
-		static JSValue property_proxy_set_proxy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+		static JSValue property_proxy_set_proxy(JSContext* ctx, JSValueConst this_val, JSValueConst val, int magic) {
 			using traits_t = member_object_traits_t<decltype(ptr)>;
 			using owner_t = std::conditional_t<std::is_void_v<subtype_t>, typename traits_t::owner, subtype_t>;
 			using member_t = typename traits_t::value;
 
-			owner_t* obj = check_property_owner<owner_t>(ctx, this_val);
+			owner_t* obj = check_property_owner<owner_t>(ctx, this_val, static_cast<JSClassID>(magic));
 			if (obj == nullptr) {
 				return JS_EXCEPTION;
-			}
-			if (argc < 1) {
-				return throw_type_error(ctx, "error.parameter", "Missing value for container assignment.\n");
 			}
 
 			member_t& member = obj->*ptr;
 
 			// assign from another proxy of the same container type (mutable or const)
-			if (auto* source = get_variable<proxy_view_t<member_t>*>(ctx, argv[0])) {
+			if (auto* source = get_variable<proxy_view_t<member_t>*>(ctx, val)) {
 				member = *source->ptr;
 				return JS_UNDEFINED;
 			}
-			if (auto* source_const = get_variable<proxy_view_t<const member_t>*>(ctx, argv[0])) {
+			if (auto* source_const = get_variable<proxy_view_t<const member_t>*>(ctx, val)) {
 				member = *source_const->ptr;
 				return JS_UNDEFINED;
 			}
 
 			// assign from JS Array / Object
-			if (JS_IsObject(argv[0])) {
+			if (JS_IsObject(val)) {
 				if constexpr (is_queue<member_t>::value || is_heap<member_t>::value) {
 					while (!member.empty()) {
 						member.pop();
 					}
 					int64_t len = 0;
-					if (JS_GetLength(ctx, argv[0], &len) == 0) {
+					if (JS_GetLength(ctx, val, &len) == 0) {
 						for (int64_t i = 0; i < len; i++) {
-							JSValue elem = JS_GetPropertyInt64(ctx, argv[0], i);
+							JSValue elem = JS_GetPropertyInt64(ctx, val, i);
 							if (!JS_IsException(elem)) {
 								member.push(get_variable<typename member_t::value_type>(ctx, elem));
 							} else {
@@ -5358,7 +5548,7 @@ namespace iris {
 						}
 					}
 				} else {
-					member = get_variable<member_t>(ctx, argv[0]);
+					member = get_variable<member_t>(ctx, val);
 				}
 				return JS_UNDEFINED;
 			}
