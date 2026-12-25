@@ -806,6 +806,314 @@ static void test_coroutines_and_early_vm_shutdown() {
 
 	printf("[PASS] test_coroutines_and_early_vm_shutdown\n");
 }
+
+// Multi-VM concurrency demo: N independent QuickJS runtimes on N warps running in parallel across M worker threads,
+// sharing an atomic shared_object_t and performing lock-free cross-VM RPC via encode()/decode() + Promise/C++20 coroutines
+namespace qjs_multi_vm_demo {
+	struct shared_counter_t : js_t::shared_object_t<shared_counter_t> {
+		static std::atomic<int> live_count;
+		std::atomic<int> total{ 0 };
+
+		shared_counter_t() noexcept {
+			live_count.fetch_add(1, std::memory_order_relaxed);
+		}
+		~shared_counter_t() noexcept {
+			live_count.fetch_sub(1, std::memory_order_relaxed);
+		}
+
+		int add(int delta) noexcept {
+			return total.fetch_add(delta, std::memory_order_acq_rel) + delta;
+		}
+
+		int get() const noexcept {
+			return total.load(std::memory_order_acquire);
+		}
+
+		static constexpr const char* js_name(std::nullptr_t) noexcept {
+			return "MultiVmSharedCounter";
+		}
+
+		static void js_registar(js_t js, std::nullptr_t) {
+			js.set_current<&shared_counter_t::add>("add");
+			js.set_current<&shared_counter_t::get>("get");
+		}
+	};
+
+	std::atomic<int> shared_counter_t::live_count{ 0 };
+
+	struct cluster_t;
+
+	struct vm_slot_t {
+		cluster_t* cluster = nullptr;
+		int id = 0;
+		JSRuntime* rt = nullptr;
+		JSContext* ctx = nullptr;
+		js_t::ref_t on_rpc;
+		int local_handled = 0; // non-atomic: protected strictly by warps[id]
+	};
+
+	struct vm_node_t {
+		vm_slot_t* slot = nullptr;
+
+		static constexpr const char* js_name(std::nullptr_t) noexcept {
+			return "MultiVmNode";
+		}
+
+		static void js_registar(js_t js, std::nullptr_t) {
+			js.set_current<&vm_node_t::get_id>("get_id");
+			js.set_current<&vm_node_t::rpc>("rpc");
+			js.set_current<&vm_node_t::run_gc>("run_gc");
+			js.set_current<&vm_node_t::finish>("finish");
+			js.set_current<&vm_node_t::fail>("fail");
+		}
+
+		int get_id() const noexcept {
+			return slot->id;
+		}
+
+		void run_gc() noexcept {
+			JS_RunGC(slot->rt);
+		}
+
+		void fail(std::string_view msg) {
+			fprintf(stderr, "quickjs multi-VM async error on VM %d: %.*s\n", slot->id, static_cast<int>(msg.size()), msg.data());
+			IRIS_ASSERT(false);
+		}
+
+		iris_coroutine_t<js_t::optional_result_t<js_t::ref_t>> rpc(int target_id, js_t::ref_t payload);
+		void finish();
+	};
+
+	struct cluster_t {
+		static constexpr int vm_count = 4;
+		static constexpr int tasks_per_vm = 8;
+		static constexpr int rounds_per_task = 4;
+
+		worker_t worker;
+		std::vector<warp_t> warps;
+		std::vector<vm_slot_t> vms;
+		js_t::shared_ref_t<shared_counter_t> shared_counter;
+		std::atomic<int> ready_vms{ 0 };
+		std::atomic<int> finished_vms{ 0 };
+		std::atomic<int> destroyed_vms{ 0 };
+		std::atomic<int> total_replies{ 0 };
+
+		cluster_t() : worker(4), vms(vm_count) {
+			warps.reserve(vm_count);
+			for (int i = 0; i < vm_count; ++i) {
+				warps.emplace_back(worker);
+				vms[i].cluster = this;
+				vms[i].id = i;
+			}
+			shared_counter = js_t::make_shared<shared_counter_t>();
+		}
+
+		void schedule_shutdown() {
+			for (int i = 0; i < vm_count; ++i) {
+				// queue_routine_post guarantees teardown never runs inline inside node.finish()
+				warps[i].queue_routine_post([this, i]() {
+					vm_slot_t& vm = vms[i];
+					if (vm.ctx != nullptr) {
+						JS_UpdateStackTop(vm.rt);
+						js_t js(vm.ctx);
+						js.deref(std::move(vm.on_rpc));
+						JS_FreeContext(vm.ctx);
+						JS_FreeRuntime(vm.rt);
+						vm.ctx = nullptr;
+						vm.rt = nullptr;
+					}
+					if (destroyed_vms.fetch_add(1, std::memory_order_acq_rel) + 1 == vm_count) {
+						worker.terminate();
+					}
+				});
+			}
+		}
+	};
+
+	iris_coroutine_t<js_t::optional_result_t<js_t::ref_t>> vm_node_t::rpc(int target_id, js_t::ref_t payload) {
+		vm_slot_t* caller = slot;
+		cluster_t* cluster = caller->cluster;
+		IRIS_ASSERT(target_id >= 0 && target_id < cluster_t::vm_count);
+
+		// 1. On caller VM's warp: serialize JS object to bytes and release caller ref before switching
+		js_t caller_js(caller->ctx);
+		auto encoded_req = caller_js.encode(payload);
+		caller_js.deref(std::move(payload));
+		if (!encoded_req) {
+			co_return js_t::result_error_t(std::move(encoded_req.message));
+		}
+		std::string req_bytes = std::move(encoded_req.value());
+
+		// 2. Switch to target VM's warp (mutually exclusive with all other tasks on target VM)
+		warp_t* caller_warp = co_await iris_switch(&cluster->warps[target_id]);
+
+		vm_slot_t& target = cluster->vms[target_id];
+		target.local_handled++; // SAFE: serialized by warps[target_id]
+		js_t target_js(target.ctx);
+		auto decoded_req = target_js.decode<js_t::ref_t>(req_bytes);
+		if (!decoded_req) {
+			co_await iris_switch(caller_warp);
+			co_return js_t::result_error_t(std::move(decoded_req.message));
+		}
+
+		auto reply = target_js.call<js_t::ref_t>(target.on_rpc, std::move(decoded_req.value()));
+		if (!reply) {
+			co_await iris_switch(caller_warp);
+			co_return js_t::result_error_t(std::move(reply.message));
+		}
+
+		auto encoded_reply = target_js.encode(reply.value());
+		target_js.deref(std::move(reply.value()));
+		if (!encoded_reply) {
+			co_await iris_switch(caller_warp);
+			co_return js_t::result_error_t(std::move(encoded_reply.message));
+		}
+		std::string reply_bytes = std::move(encoded_reply.value());
+
+		// 3. Switch back to caller VM's warp and decode reply into caller runtime
+		co_await iris_switch(caller_warp);
+		auto decoded_reply = js_t(caller->ctx).decode<js_t::ref_t>(reply_bytes);
+		if (!decoded_reply) {
+			co_return js_t::result_error_t(std::move(decoded_reply.message));
+		}
+
+		cluster->total_replies.fetch_add(1, std::memory_order_relaxed);
+		co_return std::move(decoded_reply.value());
+	}
+
+	void vm_node_t::finish() {
+		cluster_t* cluster = slot->cluster;
+		if (cluster->finished_vms.fetch_add(1, std::memory_order_acq_rel) + 1 == cluster_t::vm_count) {
+			cluster->schedule_shutdown();
+		}
+	}
+}
+
+static void test_multi_vm_concurrency() {
+	using namespace qjs_multi_vm_demo;
+	shared_counter_t::live_count.store(0, std::memory_order_relaxed);
+
+	{
+		cluster_t cluster;
+		cluster.worker.start();
+
+		for (int i = 0; i < cluster_t::vm_count; ++i) {
+			cluster.warps[i].queue_routine([&cluster, i]() {
+				vm_slot_t& vm = cluster.vms[i];
+				vm.rt = JS_NewRuntime();
+				JS_SetDumpFlags(vm.rt, JS_ABORT_ON_LEAKS);
+				vm.ctx = JS_NewContext(vm.rt);
+				js_t js(vm.ctx);
+
+				auto counter_type = js.make_registry_type<shared_counter_t>();
+				auto node_type = js.make_registry_type<vm_node_t>();
+				auto counter_view = js.make_registry_object_view(cluster.shared_counter.get());
+				js.set_global("shared_counter", std::move(counter_view));
+				auto node_ref = js.make_registry_object<vm_node_t>();
+				node_ref.get()->slot = &vm;
+				js.set_global("node", std::move(node_ref));
+				js.set_global("VM_ID", i);
+				js.set_global("VM_COUNT", cluster_t::vm_count);
+				js.set_global("TASKS_PER_VM", cluster_t::tasks_per_vm);
+				js.set_global("ROUNDS_PER_TASK", cluster_t::rounds_per_task);
+				js.deref(std::move(counter_type));
+				js.deref(std::move(node_type));
+
+				auto init_res = js.eval<void>(R"(
+					globalThis.local_seq = 0;
+					globalThis.on_rpc = function(msg) {
+						globalThis.local_seq += 1;
+						shared_counter.add(1);
+						let s = 0;
+						for (let k = 0; k < msg.items.length; ++k) {
+							s += msg.items[k];
+						}
+						return {
+							handled_by: VM_ID,
+							from: msg.from,
+							seq: msg.seq,
+							sum: s,
+							echo: msg.tag + ":ok"
+						};
+					};
+				)");
+				IRIS_ASSERT(init_res);
+				vm.on_rpc = js.get_global<js_t::ref_t>("on_rpc").value();
+
+				// Phase 2: once all VMs are initialized, launch concurrent cross-VM RPCs on all warps
+				if (cluster.ready_vms.fetch_add(1, std::memory_order_acq_rel) + 1 == cluster_t::vm_count) {
+					for (int j = 0; j < cluster_t::vm_count; ++j) {
+						cluster.warps[j].queue_routine_post([&cluster, j]() {
+							js_t vm_js(cluster.vms[j].ctx);
+							auto run_res = vm_js.eval<void>(R"(
+								(async () => {
+									const jobs = [];
+									for (let t = 1; t <= TASKS_PER_VM; ++t) {
+										jobs.push((async (taskId) => {
+											for (let r = 1; r <= ROUNDS_PER_TASK; ++r) {
+												const target = (VM_ID + taskId + r) % VM_COUNT;
+												const seq = taskId * 100 + r;
+												shared_counter.add(2);
+												const reply = await node.rpc(target, {
+													from: VM_ID,
+													seq,
+													tag: "ping",
+													items: [1, 2, seq]
+												});
+												if (reply.handled_by !== target || reply.from !== VM_ID ||
+													reply.seq !== seq || reply.sum !== seq + 3 || reply.echo !== "ping:ok") {
+													throw new Error("rpc reply mismatch");
+												}
+												if (r === 2) {
+													node.run_gc();
+												}
+											}
+										})(t));
+									}
+									await Promise.all(jobs);
+									node.finish();
+								})().catch((e) => {
+									node.fail(String(e && e.stack ? e.stack : e));
+								});
+							)");
+							if (!run_res) {
+								fprintf(stderr, "quickjs multi-VM error on VM %d: %s\n", j, run_res.message.c_str());
+								IRIS_ASSERT(false);
+							}
+							vm_js.execute_pending_jobs();
+						});
+					}
+				}
+			});
+		}
+
+		cluster.worker.join();
+		std::vector<std::reference_wrapper<warp_t>> warp_refs;
+		for (int i = 0; i < cluster_t::vm_count; ++i) {
+			warp_refs.emplace_back(cluster.warps[i]);
+		}
+		while (warp_t::poll(warp_refs.begin(), warp_refs.end())) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+
+		constexpr int expected_rpcs = cluster_t::vm_count * cluster_t::tasks_per_vm * cluster_t::rounds_per_task;
+		IRIS_ASSERT(cluster.destroyed_vms.load(std::memory_order_acquire) == cluster_t::vm_count);
+		IRIS_ASSERT(cluster.total_replies.load(std::memory_order_acquire) == expected_rpcs);
+		// Each RPC adds 2 on caller + 1 on target = 3
+		IRIS_ASSERT(cluster.shared_counter->get() == expected_rpcs * 3);
+
+		int total_handled = 0;
+		for (int i = 0; i < cluster_t::vm_count; ++i) {
+			IRIS_ASSERT(cluster.vms[i].ctx == nullptr && cluster.vms[i].rt == nullptr);
+			IRIS_ASSERT(cluster.vms[i].local_handled > 0);
+			total_handled += cluster.vms[i].local_handled;
+		}
+		IRIS_ASSERT(total_handled == expected_rpcs);
+	}
+
+	IRIS_ASSERT(shared_counter_t::live_count.load(std::memory_order_acquire) == 0);
+	printf("[PASS] test_multi_vm_concurrency\n");
+}
 #endif
 
 int main(void) {
@@ -829,6 +1137,7 @@ int main(void) {
 
 #if USE_QUICKJS_COROUTINE
 	test_coroutines_and_early_vm_shutdown();
+	test_multi_vm_concurrency();
 #endif
 
 	printf("All QuickJS tests passed!\n");

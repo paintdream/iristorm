@@ -36,6 +36,7 @@ static void test_proxy_views(lua_t lua);
 static void test_queue_faces(lua_t lua);
 static void test_shared_elements(lua_t lua);
 static void test_lua_p0_p1_regressions(lua_t lua);
+static void test_multi_vm_concurrency();
 
 struct vector3 {
 	float x, y, z;
@@ -1070,6 +1071,7 @@ static void test_coroutines(lua_t lua) {
 }
 
 int main(void) {
+	setvbuf(stdout, nullptr, _IONBF, 0);
 	lua_State* L = luaL_newstate();
 	luaL_openlibs(L);
 	lua_t lua(L);
@@ -1088,6 +1090,8 @@ int main(void) {
 
 	lua_close(L);
 	IRIS_ASSERT(ref_count.load(std::memory_order_acquire) == 0);
+
+	test_multi_vm_concurrency();
 	return 0;
 }
 
@@ -2296,4 +2300,298 @@ end
 #endif
 
 	printf("lua p0/p1 regressions passed!\n");
+}
+
+// multi-VM concurrency demo: N independent Lua VMs on N warps running in parallel across M worker threads,
+// sharing an atomic shared_object_t and performing lock-free cross-VM RPC via encode()/decode() + C++20 coroutines
+namespace lua_multi_vm_demo {
+#if USE_LUA_COROUTINE && LUA_VERSION_NUM >= 503
+	struct shared_counter_t : lua_t::shared_object_t<shared_counter_t> {
+		static std::atomic<int> live_count;
+		std::atomic<int> total{ 0 };
+
+		shared_counter_t() noexcept {
+			live_count.fetch_add(1, std::memory_order_relaxed);
+		}
+		~shared_counter_t() noexcept {
+			live_count.fetch_sub(1, std::memory_order_relaxed);
+		}
+
+		int add(int delta) noexcept {
+			return total.fetch_add(delta, std::memory_order_acq_rel) + delta;
+		}
+
+		int get() const noexcept {
+			return total.load(std::memory_order_acquire);
+		}
+
+		static constexpr const char* lua_typename() noexcept {
+			return "multi_vm_shared_counter_t";
+		}
+
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current<&shared_counter_t::add>("add");
+			lua.set_current<&shared_counter_t::get>("get");
+		}
+	};
+
+	std::atomic<int> shared_counter_t::live_count{ 0 };
+
+	struct cluster_t;
+
+	struct vm_slot_t {
+		cluster_t* cluster = nullptr;
+		int id = 0;
+		lua_State* L = nullptr;
+		lua_t::ref_t on_rpc;
+		int local_handled = 0; // non-atomic: protected strictly by warps[id]
+	};
+
+	struct vm_node_t {
+		vm_slot_t* slot = nullptr;
+
+		static constexpr const char* lua_typename() noexcept {
+			return "multi_vm_node_t";
+		}
+
+		static void lua_registar(lua_t lua, std::nullptr_t) {
+			lua.set_current<&vm_node_t::get_id>("get_id");
+			lua.set_current<&vm_node_t::rpc>("rpc");
+			lua.set_current<&vm_node_t::finish>("finish");
+		}
+
+		int get_id() const noexcept {
+			return slot->id;
+		}
+
+		iris_coroutine_t<lua_t::optional_result_t<lua_t::ref_t>> rpc(int target_id, lua_t::ref_t payload);
+		void finish();
+	};
+
+	struct cluster_t {
+		static constexpr int vm_count = 4;
+		static constexpr int coros_per_vm = 8;
+		static constexpr int rounds_per_coro = 4;
+
+		worker_t worker;
+		std::vector<warp_t> warps;
+		std::vector<vm_slot_t> vms;
+		lua_t::shared_ref_t<shared_counter_t> shared_counter;
+		std::atomic<int> ready_vms{ 0 };
+		std::atomic<int> finished_vms{ 0 };
+		std::atomic<int> destroyed_vms{ 0 };
+		std::atomic<int> total_replies{ 0 };
+
+		cluster_t() : worker(4), vms(vm_count) {
+			warps.reserve(vm_count);
+			for (int i = 0; i < vm_count; ++i) {
+				warps.emplace_back(worker);
+				vms[i].cluster = this;
+				vms[i].id = i;
+			}
+			shared_counter = lua_t::shared_ref_t<shared_counter_t>::make();
+		}
+
+		void schedule_shutdown() {
+			for (int i = 0; i < vm_count; ++i) {
+				// queue_routine_post guarantees teardown never runs inline inside node:finish()
+				warps[i].queue_routine_post([this, i]() {
+					vm_slot_t& vm = vms[i];
+					if (vm.L != nullptr) {
+						lua_t lua(vm.L);
+						lua.deref(std::move(vm.on_rpc));
+						lua_close(vm.L);
+						vm.L = nullptr;
+					}
+					if (destroyed_vms.fetch_add(1, std::memory_order_acq_rel) + 1 == vm_count) {
+						worker.terminate();
+					}
+				});
+			}
+		}
+	};
+
+	iris_coroutine_t<lua_t::optional_result_t<lua_t::ref_t>> vm_node_t::rpc(int target_id, lua_t::ref_t payload) {
+		vm_slot_t* caller = slot;
+		cluster_t* cluster = caller->cluster;
+		IRIS_ASSERT(target_id >= 0 && target_id < cluster_t::vm_count);
+
+		// 1. On caller VM's warp: serialize payload into lock-free bytes and release caller ref before switching
+		lua_t caller_lua(caller->L);
+		auto encoded_req = caller_lua.encode<std::string>(payload);
+		caller_lua.deref(std::move(payload));
+		if (!encoded_req) {
+			co_return lua_t::result_error_t(std::move(encoded_req.message));
+		}
+		std::string req_bytes = std::move(encoded_req.value());
+
+		// 2. Switch to target VM's warp (mutually exclusive with all other tasks on target VM)
+		warp_t* caller_warp = co_await iris_switch(&cluster->warps[target_id]);
+
+		vm_slot_t& target = cluster->vms[target_id];
+		target.local_handled++; // SAFE: serialized by warps[target_id]
+		lua_t target_lua(target.L);
+		auto decoded_req = target_lua.decode<lua_t::ref_t>(req_bytes);
+		if (!decoded_req) {
+			co_await iris_switch(caller_warp);
+			co_return lua_t::result_error_t(std::move(decoded_req.message));
+		}
+
+		// Invoke non-yielding Lua handler on target VM
+		auto reply = target_lua.call<lua_t::ref_t>(target.on_rpc, std::move(decoded_req.value()));
+		if (!reply) {
+			co_await iris_switch(caller_warp);
+			co_return lua_t::result_error_t(std::move(reply.message));
+		}
+
+		auto encoded_reply = target_lua.encode<std::string>(reply.value());
+		target_lua.deref(std::move(reply.value()));
+		if (!encoded_reply) {
+			co_await iris_switch(caller_warp);
+			co_return lua_t::result_error_t(std::move(encoded_reply.message));
+		}
+		std::string reply_bytes = std::move(encoded_reply.value());
+
+		// 3. Switch back to caller VM's warp and decode reply inside caller VM
+		co_await iris_switch(caller_warp);
+		auto decoded_reply = lua_t(caller->L).decode<lua_t::ref_t>(reply_bytes);
+		if (!decoded_reply) {
+			co_return lua_t::result_error_t(std::move(decoded_reply.message));
+		}
+
+		cluster->total_replies.fetch_add(1, std::memory_order_relaxed);
+		co_return std::move(decoded_reply.value());
+	}
+
+	void vm_node_t::finish() {
+		cluster_t* cluster = slot->cluster;
+		if (cluster->finished_vms.fetch_add(1, std::memory_order_acq_rel) + 1 == cluster_t::vm_count) {
+			cluster->schedule_shutdown();
+		}
+	}
+#endif
+}
+
+static void test_multi_vm_concurrency() {
+#if USE_LUA_COROUTINE && LUA_VERSION_NUM >= 503
+	using namespace lua_multi_vm_demo;
+	shared_counter_t::live_count.store(0, std::memory_order_relaxed);
+
+	{
+		cluster_t cluster;
+		cluster.worker.start();
+
+		for (int i = 0; i < cluster_t::vm_count; ++i) {
+			cluster.warps[i].queue_routine([&cluster, i]() {
+				vm_slot_t& vm = cluster.vms[i];
+				vm.L = luaL_newstate();
+				luaL_openlibs(vm.L);
+				lua_t lua(vm.L);
+
+				auto counter_type = lua.make_registry_type<shared_counter_t>();
+				auto node_type = lua.make_registry_type<vm_node_t>();
+				lua.set_global("shared_counter", cluster.shared_counter);
+				auto node_ref = lua.make_registry_object<vm_node_t>();
+				node_ref.get()->slot = &vm;
+				lua.set_global("node", std::move(node_ref));
+				lua.set_global("VM_ID", i);
+				lua.set_global("VM_COUNT", cluster_t::vm_count);
+				lua.set_global("COROS_PER_VM", cluster_t::coros_per_vm);
+				lua.set_global("ROUNDS_PER_CORO", cluster_t::rounds_per_coro);
+				lua.deref(std::move(counter_type));
+				lua.deref(std::move(node_type));
+
+				auto init_res = lua.call<void>(lua.load(R"lua(
+					local_seq = 0
+					function on_rpc(msg)
+						local_seq = local_seq + 1
+						shared_counter:add(1)
+						local s = 0
+						for idx = 1, #msg.items do
+							s = s + msg.items[idx]
+						end
+						return {
+							handled_by = VM_ID,
+							from = msg.from,
+							seq = msg.seq,
+							sum = s,
+							echo = msg.tag .. ":ok"
+						}
+					end
+				)lua").value());
+				IRIS_ASSERT(init_res);
+				vm.on_rpc = lua.get_global<lua_t::ref_t>("on_rpc").value();
+
+				// Phase 2: once all VMs are initialized, launch concurrent cross-VM RPCs on all warps
+				if (cluster.ready_vms.fetch_add(1, std::memory_order_acq_rel) + 1 == cluster_t::vm_count) {
+					for (int j = 0; j < cluster_t::vm_count; ++j) {
+						cluster.warps[j].queue_routine_post([&cluster, j]() {
+							lua_t vm_lua(cluster.vms[j].L);
+							auto run_res = vm_lua.call<void>(vm_lua.load(R"lua(
+								local done = 0
+								for c = 1, COROS_PER_VM do
+									coroutine.wrap(function()
+										for r = 1, ROUNDS_PER_CORO do
+											local target = (VM_ID + c + r) % VM_COUNT
+											local seq = c * 100 + r
+											shared_counter:add(2)
+											local reply = node:rpc(target, {
+												from = VM_ID,
+												seq = seq,
+												tag = "ping",
+												items = { 1, 2, seq }
+											})
+											assert(reply.handled_by == target)
+											assert(reply.from == VM_ID)
+											assert(reply.seq == seq)
+											assert(reply.sum == seq + 3)
+											assert(reply.echo == "ping:ok")
+											if r == 2 then
+												collectgarbage("step", 10)
+											end
+										end
+										done = done + 1
+										if done == COROS_PER_VM then
+											node:finish()
+										end
+									end)()
+								end
+							)lua").value());
+							if (!run_res) {
+								fprintf(stderr, "lua multi-VM error on VM %d: %s\n", j, run_res.message.c_str());
+								IRIS_ASSERT(false);
+							}
+						});
+					}
+				}
+			});
+		}
+
+		cluster.worker.join();
+		std::vector<std::reference_wrapper<warp_t>> warp_refs;
+		for (int i = 0; i < cluster_t::vm_count; ++i) {
+			warp_refs.emplace_back(cluster.warps[i]);
+		}
+		while (warp_t::poll(warp_refs.begin(), warp_refs.end())) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+
+		constexpr int expected_rpcs = cluster_t::vm_count * cluster_t::coros_per_vm * cluster_t::rounds_per_coro;
+		IRIS_ASSERT(cluster.destroyed_vms.load(std::memory_order_acquire) == cluster_t::vm_count);
+		IRIS_ASSERT(cluster.total_replies.load(std::memory_order_acquire) == expected_rpcs);
+		// Each RPC adds 2 on caller + 1 on target = 3
+		IRIS_ASSERT(cluster.shared_counter->get() == expected_rpcs * 3);
+
+		int total_handled = 0;
+		for (int i = 0; i < cluster_t::vm_count; ++i) {
+			IRIS_ASSERT(cluster.vms[i].L == nullptr);
+			IRIS_ASSERT(cluster.vms[i].local_handled > 0);
+			total_handled += cluster.vms[i].local_handled;
+		}
+		IRIS_ASSERT(total_handled == expected_rpcs);
+	}
+
+	IRIS_ASSERT(shared_counter_t::live_count.load(std::memory_order_acquire) == 0);
+	printf("lua multi-VM concurrency demo passed!\n");
+#endif
 }
