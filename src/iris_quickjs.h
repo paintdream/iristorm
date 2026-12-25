@@ -1570,6 +1570,68 @@ namespace iris {
 			return make_ref_owned(context, JS_NewArray(context));
 		}
 
+		// create a frozen JS Object { Name: value, ... } for an enum type
+		template <typename enum_t>
+		ref_t make_enum() {
+			static_assert(std::is_enum_v<enum_t>, "make_enum requires an enum type.");
+			auto guard = write_fence();
+
+			JSContext* ctx = context;
+			JSValue obj = JS_NewObject(ctx);
+			if (JS_IsException(obj)) {
+				extract_exception(ctx);
+				return ref_t();
+			}
+			const auto& entries = iris_enum_entries<enum_t>();
+			for (size_t i = 0; i < entries.size(); ++i) {
+				JSAtom atom = JS_NewAtomLen(ctx, entries[i].name.data(), entries[i].name.size());
+				if (atom != JS_ATOM_NULL) {
+					JSValue val = make_js_variable(ctx, entries[i].value);
+					if (!JS_IsException(val)) {
+						if (JS_SetProperty(ctx, obj, atom, val) < 0) {
+							extract_exception(ctx);
+						}
+					} else {
+						extract_exception(ctx);
+					}
+					JS_FreeAtom(ctx, atom);
+				}
+			}
+			if (JS_FreezeObject(ctx, obj) < 0) {
+				extract_exception(ctx);
+			}
+			return make_ref_owned(ctx, obj);
+		}
+
+		// create a frozen JS Array [value1, value2, ...] for an enum type
+		template <typename enum_t>
+		ref_t make_enum_list() {
+			static_assert(std::is_enum_v<enum_t>, "make_enum_list requires an enum type.");
+			auto guard = write_fence();
+
+			JSContext* ctx = context;
+			JSValue arr = JS_NewArray(ctx);
+			if (JS_IsException(arr)) {
+				extract_exception(ctx);
+				return ref_t();
+			}
+			const auto& entries = iris_enum_entries<enum_t>();
+			for (size_t i = 0; i < entries.size(); ++i) {
+				JSValue val = make_js_variable(ctx, entries[i].value);
+				if (!JS_IsException(val)) {
+					if (JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), val) < 0) {
+						extract_exception(ctx);
+					}
+				} else {
+					extract_exception(ctx);
+				}
+			}
+			if (JS_FreezeObject(ctx, arr) < 0) {
+				extract_exception(ctx);
+			}
+			return make_ref_owned(ctx, arr);
+		}
+
 		// dereference a ref_t / reftype_t / refvalue_t
 		template <typename value_t>
 		void deref(value_t&& r) noexcept {

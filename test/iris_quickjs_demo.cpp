@@ -1247,6 +1247,12 @@ static void test_enum_binding(js_t js) {
 	holder->perm_scores[perm_t::Read | perm_t::Write] = 77;
 	holder->palette = { color_t::Red, color_t::Blue };
 	js.set_global("enum_holder", holder);
+	js.set_global("Color", js.make_enum<color_t>());
+	js.set_global("ColorList", js.make_enum_list<color_t>());
+	js.set_global("Perm", js.make_enum<perm_t>());
+	js.set_global("PermList", js.make_enum_list<perm_t>());
+	js.set_global("IntEnum", js.make_enum<int_enum_t>());
+	js.set_global("IntEnumList", js.make_enum_list<int_enum_t>());
 
 	// C++ ref_t get/set with enum keys
 	auto obj = js.make_table([](js_t) {});
@@ -1423,6 +1429,48 @@ static void test_enum_binding(js_t js) {
 		assertEq(enum_holder.palette.length, 3);
 		assertEq(enum_holder.palette[2], "Blue");
 		assertThrows(() => { enum_holder.palette.push_back("Bad"); });
+
+		// 8. make_enum and make_enum_list (frozen lookup object and ordered array)
+		assertEq(Color.Red, "Red");
+		assertEq(Color.Green, "Green");
+		assertEq(Color.Blue, "Blue");
+		assertEq(Color.NonExistent, undefined);
+		assertEq(echo_color(Color.Green), Color.Green);
+		assertEq(Object.isFrozen(Color), true);
+		assertEq(Object.keys(Color).join(","), "Red,Green,Blue");
+		assertThrows(() => { "use strict"; Color.Red = "Hacked"; });
+		assertThrows(() => { "use strict"; Color.Yellow = "Yellow"; });
+		assertEq(Color.Red, "Red");
+		assertEq(Color.Yellow, undefined);
+
+		assertEq(Array.isArray(ColorList), true);
+		assertEq(Object.isFrozen(ColorList), true);
+		assertEq(ColorList.length, 3);
+		assertEq(ColorList.join(","), "Red,Green,Blue");
+		const collected = [];
+		for (const v of ColorList) collected.push(v);
+		assertEq(collected.join(","), "Red,Green,Blue");
+		assertThrows(() => { "use strict"; ColorList[0] = "Hacked"; });
+		assertThrows(() => { "use strict"; ColorList.push("Yellow"); });
+		assertEq(ColorList.length, 3);
+
+		assertEq(Perm.None, "None");
+		assertEq(Perm.Read, "Read");
+		assertEq(Perm.HighBit, "HighBit");
+		assertEq(Perm.ReadWrite, "Read|Write");
+		assertEq(echo_perm(Perm.ReadWrite), Perm.ReadWrite);
+		assertEq(Object.isFrozen(Perm), true);
+		assertEq(PermList.length, 7);
+		assertEq(PermList[0], "None");
+		assertEq(PermList[1], "Read");
+		assertThrows(() => { "use strict"; Perm.Read = "X"; });
+
+		assertEq(IntEnum.First, 10);
+		assertEq(IntEnum.Second, 20);
+		assertEq(IntEnumList.length, 2);
+		assertEq(IntEnumList[0], 10);
+		assertEq(IntEnumList[1], 20);
+		assertThrows(() => { "use strict"; IntEnum.First = 99; });
 	)js");
 	if (!res) {
 		fprintf(stderr, "quickjs test_enum_binding error: %s\n", res.message.c_str());

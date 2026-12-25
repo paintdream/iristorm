@@ -1915,6 +1915,43 @@ namespace iris {
 			return ref_t(luaL_ref(L, LUA_REGISTRYINDEX));
 		}
 
+		// make a read-only enum lookup table { Name = value, ... }
+		template <typename enum_t>
+		ref_t make_enum() {
+			static_assert(std::is_enum_v<enum_t>, "make_enum requires an enum type.");
+			auto guard = write_fence();
+
+			lua_State* L = state;
+			stack_guard_t stack_guard(L);
+			const auto& entries = iris_enum_entries<enum_t>();
+			lua_createtable(L, 0, static_cast<int>(entries.size()));
+			for (size_t i = 0; i < entries.size(); ++i) {
+				lua_pushlstring(L, entries[i].name.data(), entries[i].name.size());
+				push_variable(L, entries[i].value);
+				lua_rawset(L, -3);
+			}
+			wrap_readonly_enum_table(L);
+			return ref_t(luaL_ref(L, LUA_REGISTRYINDEX));
+		}
+
+		// make a read-only ordered enum array { value1, value2, ... }
+		template <typename enum_t>
+		ref_t make_enum_list() {
+			static_assert(std::is_enum_v<enum_t>, "make_enum_list requires an enum type.");
+			auto guard = write_fence();
+
+			lua_State* L = state;
+			stack_guard_t stack_guard(L);
+			const auto& entries = iris_enum_entries<enum_t>();
+			lua_createtable(L, static_cast<int>(entries.size()), 0);
+			for (size_t i = 0; i < entries.size(); ++i) {
+				push_variable(L, entries[i].value);
+				lua_rawseti(L, -2, static_cast<int>(i) + 1);
+			}
+			wrap_readonly_enum_table(L);
+			return ref_t(luaL_ref(L, LUA_REGISTRYINDEX));
+		}
+
 		template <typename func_t>
 		ref_t make_thread(func_t&& func) {
 			auto guard = write_fence();
@@ -3297,6 +3334,67 @@ namespace iris {
 		template <typename tuple_t, size_t... I>
 		static constexpr bool has_strict_enum_tuple(std::index_sequence<I...>) noexcept {
 			return (has_strict_enum_check<std::tuple_element_t<I, tuple_t>>() || ...);
+		}
+
+		static int enum_readonly_newindex(lua_State* L) {
+			return syserror(L, "error.exec", "Cannot modify a read-only enum table.\n");
+		}
+
+		static int enum_readonly_next(lua_State* L) {
+			lua_settop(L, 2);
+			if (lua_next(L, 1)) {
+				return 2;
+			} else {
+				lua_pushnil(L);
+				return 1;
+			}
+		}
+
+		static int enum_readonly_pairs(lua_State* L) {
+			lua_pushcfunction(L, &iris_lua_t::enum_readonly_next);
+			lua_pushvalue(L, lua_upvalueindex(1));
+			lua_pushnil(L);
+			return 3;
+		}
+
+		static int enum_readonly_len(lua_State* L) {
+			lua_pushinteger(L, static_cast<lua_Integer>(lua_rawlen(L, lua_upvalueindex(1))));
+			return 1;
+		}
+
+		// Wrap the backing table on top of the stack in a read-only proxy table
+		static void wrap_readonly_enum_table(lua_State* L) {
+#if LUA_VERSION_NUM >= 502
+			lua_newtable(L);
+			lua_createtable(L, 0, 5);
+
+			lua_pushvalue(L, -3);
+			lua_setfield(L, -2, "__index");
+
+			lua_pushcfunction(L, &iris_lua_t::enum_readonly_newindex);
+			lua_setfield(L, -2, "__newindex");
+
+			lua_pushvalue(L, -3);
+			lua_pushcclosure(L, &iris_lua_t::enum_readonly_pairs, 1);
+			lua_setfield(L, -2, "__pairs");
+
+			lua_pushvalue(L, -3);
+			lua_pushcclosure(L, &iris_lua_t::enum_readonly_len, 1);
+			lua_setfield(L, -2, "__len");
+
+			lua_pushboolean(L, 0);
+			lua_setfield(L, -2, "__metatable");
+
+			lua_setmetatable(L, -2);
+			lua_remove(L, -2);
+#else
+			lua_createtable(L, 0, 2);
+			lua_pushcfunction(L, &iris_lua_t::enum_readonly_newindex);
+			lua_setfield(L, -2, "__newindex");
+			lua_pushboolean(L, 0);
+			lua_setfield(L, -2, "__metatable");
+			lua_setmetatable(L, -2);
+#endif
 		}
 
 		// Parse a Lua value into a string-reflected enum (non-flags: strict string; flags: strict "A|B" string or string array table)

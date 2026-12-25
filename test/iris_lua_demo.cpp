@@ -2729,6 +2729,12 @@ static void test_enum_binding(lua_t lua) {
 	holder->perm_scores[perm_t::Read | perm_t::Write] = 77;
 	holder->palette = { color_t::Red, color_t::Blue };
 	lua.set_global("enum_holder", holder);
+	lua.set_global("Color", lua.make_enum<color_t>());
+	lua.set_global("ColorList", lua.make_enum_list<color_t>());
+	lua.set_global("Perm", lua.make_enum<perm_t>());
+	lua.set_global("PermList", lua.make_enum_list<perm_t>());
+	lua.set_global("IntEnum", lua.make_enum<int_enum_t>());
+	lua.set_global("IntEnumList", lua.make_enum_list<int_enum_t>());
 
 	// C++ ref_t get/set with enum keys
 	auto tbl = lua.make_table([](lua_t) {});
@@ -2888,6 +2894,42 @@ static void test_enum_binding(lua_t lua) {
 		getmetatable(enum_holder.palette).push_back(enum_holder.palette, "Blue")
 		assert(#enum_holder.palette == 3 and enum_holder.palette[3] == "Blue")
 		assert(not pcall(function() getmetatable(enum_holder.palette).push_back(enum_holder.palette, "Bad") end))
+
+		-- 8. make_enum and make_enum_list (read-only lookup table and ordered list)
+		assert(Color.Red == "Red" and Color.Green == "Green" and Color.Blue == "Blue")
+		assert(Color.NonExistent == nil)
+		assert(echo_color(Color.Green) == Color.Green)
+		local seen = {}
+		local count = 0
+		for k, v in pairs(Color) do
+			seen[k] = v
+			count = count + 1
+		end
+		assert(count == 3 and seen.Red == "Red" and seen.Green == "Green" and seen.Blue == "Blue")
+		assert(not pcall(function() Color.Red = "Hacked" end))
+		assert(not pcall(function() Color.Yellow = "Yellow" end))
+		assert(Color.Red == "Red" and Color.Yellow == nil)
+
+		assert(#ColorList == 3)
+		assert(ColorList[1] == "Red" and ColorList[2] == "Green" and ColorList[3] == "Blue")
+		local collected = {}
+		for i, v in ipairs(ColorList) do
+			collected[i] = v
+		end
+		assert(#collected == 3 and collected[1] == "Red" and collected[2] == "Green" and collected[3] == "Blue")
+		assert(not pcall(function() ColorList[1] = "Hacked" end))
+		assert(not pcall(function() ColorList[4] = "Yellow" end))
+		assert(#ColorList == 3 and ColorList[1] == "Red")
+
+		assert(Perm.None == "None" and Perm.Read == "Read" and Perm.HighBit == "HighBit")
+		assert(Perm.ReadWrite == "Read|Write")
+		assert(echo_perm(Perm.ReadWrite) == Perm.ReadWrite)
+		assert(#PermList == 7 and PermList[1] == "None" and PermList[2] == "Read")
+		assert(not pcall(function() Perm.Read = "X" end))
+
+		assert(IntEnum.First == 10 and IntEnum.Second == 20)
+		assert(#IntEnumList == 2 and IntEnumList[1] == 10 and IntEnumList[2] == 20)
+		assert(not pcall(function() IntEnum.First = 99 end))
 	)lua").value());
 	if (!res) {
 		fprintf(stderr, "test_enum_binding error: %s\n", res.message.c_str());
