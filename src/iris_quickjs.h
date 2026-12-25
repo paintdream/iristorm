@@ -3050,22 +3050,22 @@ namespace iris {
 		struct has_reserve<type_t, iris_void_t<decltype(std::declval<type_t>().reserve(1))>> : std::true_type {};
 
 		// --- RAII C-string holder for temporary string_view / const char* call arguments ---
-		template <typename type_t>
+		template <typename type_t, typename = void>
 		struct arg_holder_t {
 			type_t value;
 			arg_holder_t(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) : value(get_variable<type_t, true>(ctx, val, known_cid)) {}
 			type_t&& get() noexcept { return std::move(value); }
 		};
 
-		template <typename type_t>
-		struct arg_holder_t<type_t&> {
+		template <typename type_t, typename dummy_t>
+		struct arg_holder_t<type_t&, dummy_t> {
 			type_t& value;
 			arg_holder_t(JSContext* ctx, JSValueConst val, JSClassID known_cid = JS_INVALID_CLASS_ID) : value(get_variable<type_t&, true>(ctx, val, known_cid)) {}
 			type_t& get() noexcept { return value; }
 		};
 
-		template <>
-		struct arg_holder_t<std::string_view> {
+		template <typename dummy_t>
+		struct arg_holder_t<std::string_view, dummy_t> {
 			JSContext* ctx = nullptr;
 			const char* ptr = nullptr;
 			size_t len = 0;
@@ -3090,8 +3090,8 @@ namespace iris {
 			}
 		};
 
-		template <>
-		struct arg_holder_t<const char*> {
+		template <typename dummy_t>
+		struct arg_holder_t<const char*, dummy_t> {
 			JSContext* ctx = nullptr;
 			const char* ptr = nullptr;
 
