@@ -1570,7 +1570,7 @@ namespace iris {
 			return make_ref_owned(context, JS_NewArray(context));
 		}
 
-		// create a frozen JS Object { Name: value, ... } for an enum type
+		// create a frozen JS Object { Name: int_value, ... } for an enum type
 		template <typename enum_t>
 		ref_t make_enum() {
 			static_assert(std::is_enum_v<enum_t>, "make_enum requires an enum type.");
@@ -1601,35 +1601,6 @@ namespace iris {
 				extract_exception(ctx);
 			}
 			return make_ref_owned(ctx, obj);
-		}
-
-		// create a frozen JS Array [value1, value2, ...] for an enum type
-		template <typename enum_t>
-		ref_t make_enum_list() {
-			static_assert(std::is_enum_v<enum_t>, "make_enum_list requires an enum type.");
-			auto guard = write_fence();
-
-			JSContext* ctx = context;
-			JSValue arr = JS_NewArray(ctx);
-			if (JS_IsException(arr)) {
-				extract_exception(ctx);
-				return ref_t();
-			}
-			const auto& entries = iris_enum_entries<enum_t>();
-			for (size_t i = 0; i < entries.size(); ++i) {
-				JSValue val = make_js_variable(ctx, entries[i].value);
-				if (!JS_IsException(val)) {
-					if (JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), val) < 0) {
-						extract_exception(ctx);
-					}
-				} else {
-					extract_exception(ctx);
-				}
-			}
-			if (JS_FreezeObject(ctx, arr) < 0) {
-				extract_exception(ctx);
-			}
-			return make_ref_owned(ctx, arr);
 		}
 
 		// dereference a ref_t / reftype_t / refvalue_t
@@ -3018,20 +2989,14 @@ namespace iris {
 			} else if constexpr (std::is_constructible_v<std::string_view, val_t>) {
 				std::string_view view(key);
 				return JS_NewAtomLen(ctx, view.data() != nullptr ? view.data() : "", view.size());
-			} else if constexpr (iris_is_string_enum_v<val_t>) {
-				if constexpr (!iris_is_flags_enum_v<val_t>) {
-					std::string_view name = iris_enum_name(key);
-					if (!name.empty()) {
-						return JS_NewAtomLen(ctx, name.data(), name.size());
-					}
-					return JS_ATOM_NULL;
-				} else {
-					auto s = iris_enum_to_string(key);
-					if (s) {
-						return JS_NewAtomLen(ctx, s->data(), s->size());
-					}
-					return JS_ATOM_NULL;
+			} else if constexpr (std::is_enum_v<val_t>) {
+				using underlying_t = std::underlying_type_t<val_t>;
+				underlying_t raw = static_cast<underlying_t>(key);
+				if (raw >= 0 && static_cast<uint64_t>(raw) <= UINT32_MAX) {
+					return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(raw));
 				}
+				std::string s = std::to_string(raw);
+				return JS_NewAtomLen(ctx, s.data(), s.size());
 			} else if constexpr (std::is_integral_v<val_t> && !std::is_same_v<val_t, bool>) {
 				if (key >= 0 && static_cast<uint64_t>(key) <= UINT32_MAX) {
 					return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(key));
@@ -3057,9 +3022,8 @@ namespace iris {
 			} else if constexpr (std::is_constructible_v<std::string_view, val_t>) {
 				std::string_view view(key);
 				return std::string(view.data() != nullptr ? view.data() : "", view.size());
-			} else if constexpr (iris_is_string_enum_v<val_t>) {
-				auto s = iris_enum_to_string(key);
-				return s ? std::move(*s) : std::string();
+			} else if constexpr (std::is_enum_v<val_t>) {
+				return std::to_string(static_cast<std::underlying_type_t<val_t>>(key));
 			} else if constexpr (std::is_integral_v<val_t>) {
 				return std::to_string(key);
 			} else {
@@ -3272,9 +3236,6 @@ namespace iris {
 					return false;
 				}
 				return b != 0;
-			} else if constexpr (iris_is_string_enum_v<value_t>) {
-				auto parsed = parse_enum_variable<value_t>(ctx, val);
-				return parsed ? *parsed : static_cast<value_t>(0);
 			} else if constexpr (std::is_integral_v<value_t> || std::is_enum_v<value_t>) {
 				if constexpr (std::is_same_v<value_t, uint64_t>) {
 					if (JS_IsBigInt(val)) {
@@ -3447,15 +3408,14 @@ namespace iris {
 				return JS_NewUint8ArrayCopy(ctx, variable.data, variable.size);
 			} else if constexpr (std::is_same_v<value_t, bool>) {
 				return JS_NewBool(ctx, variable);
-			} else if constexpr (iris_is_string_enum_v<value_t>) {
-				if constexpr (!iris_is_flags_enum_v<value_t>) {
-					std::string_view name = iris_enum_name(variable);
-					return !name.empty() ? JS_NewStringLen(ctx, name.data(), name.size()) : JS_NULL;
+			} else if constexpr (std::is_enum_v<value_t>) {
+				using underlying_t = std::underlying_type_t<value_t>;
+				if constexpr (std::is_signed_v<underlying_t>) {
+					return JS_NewInt64(ctx, static_cast<int64_t>(static_cast<underlying_t>(variable)));
 				} else {
-					auto str = iris_enum_to_string(variable);
-					return str ? JS_NewStringLen(ctx, str->data(), str->size()) : JS_NULL;
+					return JS_NewUint64(ctx, static_cast<uint64_t>(static_cast<underlying_t>(variable)));
 				}
-			} else if constexpr (std::is_integral_v<value_t> || std::is_enum_v<value_t>) {
+			} else if constexpr (std::is_integral_v<value_t>) {
 				if constexpr (std::is_signed_v<value_t>) {
 					return JS_NewInt64(ctx, static_cast<int64_t>(variable));
 				} else {
@@ -3538,118 +3498,7 @@ namespace iris {
 			}
 		}
 
-		// Compile-time detection of whether a type (or nested container/tuple) contains a string-reflected enum
-		template <typename type_t>
-		static constexpr bool has_strict_enum_check() noexcept {
-			using value_t = remove_cvref_t<type_t>;
-			if constexpr (iris_quickjs_traits_t<value_t>::value) {
-				return false;
-			} else if constexpr (iris_is_string_enum_v<value_t>) {
-				return true;
-			} else if constexpr (iris_is_keyvalue<value_t>::value) {
-				return has_strict_enum_check<typename value_t::base>();
-			} else if constexpr (iris_is_iterable<value_t>::value) {
-				if constexpr (iris_is_map<value_t>::value) {
-					return has_strict_enum_check<typename value_t::key_type>() || has_strict_enum_check<typename value_t::mapped_type>();
-				} else {
-					return has_strict_enum_check<typename value_t::value_type>();
-				}
-			} else if constexpr (iris_is_tuple<value_t>::value) {
-				return has_strict_enum_tuple_entry<value_t>();
-			} else {
-				return false;
-			}
-		}
-
-		template <typename tuple_t>
-		static constexpr bool has_strict_enum_tuple_entry() noexcept {
-			return has_strict_enum_tuple<tuple_t>(std::make_index_sequence<std::tuple_size<tuple_t>::value>{});
-		}
-
-		template <typename tuple_t, size_t... I>
-		static constexpr bool has_strict_enum_tuple(std::index_sequence<I...>) noexcept {
-			return (has_strict_enum_check<std::tuple_element_t<I, tuple_t>>() || ...);
-		}
-
-		// Parse a JS value into a string-reflected enum (non-flags: strict string; flags: strict "A|B" string or string Array)
-		template <typename enum_t>
-		static std::optional<enum_t> parse_enum_variable(JSContext* ctx, JSValueConst val) {
-			if (JS_IsString(val)) {
-				size_t len = 0;
-				const char* s = JS_ToCStringLen(ctx, &len, val);
-				if (s == nullptr) {
-					extract_exception(ctx);
-					return std::nullopt;
-				}
-				auto parsed = iris_enum_from_string<enum_t>(std::string_view(s, len));
-				JS_FreeCString(ctx, s);
-				return parsed;
-			}
-
-			if constexpr (iris_is_flags_enum_v<enum_t>) {
-				if (JS_IsArray(val)) {
-					int64_t len = 0;
-					if (JS_GetLength(ctx, val, &len) < 0 || len < 0) {
-						extract_exception(ctx);
-						return std::nullopt;
-					}
-					using underlying_t = std::underlying_type_t<enum_t>;
-					using unsigned_t = std::make_unsigned_t<underlying_t>;
-					unsigned_t acc = 0;
-					for (int64_t i = 0; i < len; ++i) {
-						JSValue elem = JS_GetPropertyInt64(ctx, val, i);
-						if (JS_IsException(elem)) {
-							extract_exception(ctx);
-							return std::nullopt;
-						}
-						if (!JS_IsString(elem)) {
-							JS_FreeValue(ctx, elem);
-							return std::nullopt;
-						}
-						size_t slen = 0;
-						const char* s = JS_ToCStringLen(ctx, &slen, elem);
-						if (s == nullptr) {
-							extract_exception(ctx);
-							JS_FreeValue(ctx, elem);
-							return std::nullopt;
-						}
-						auto parsed = iris_enum_from_string<enum_t>(std::string_view(s, slen), false);
-						JS_FreeCString(ctx, s);
-						JS_FreeValue(ctx, elem);
-						if (!parsed) {
-							return std::nullopt;
-						}
-						acc |= static_cast<unsigned_t>(static_cast<underlying_t>(*parsed));
-					}
-					return static_cast<enum_t>(static_cast<underlying_t>(acc));
-				}
-			}
-
-			return std::nullopt;
-		}
-
 		// --- Parameter validation ---
-		template <int index, typename tuple_t>
-		static bool check_tuple_enum_elements(JSContext* ctx, JSValueConst arr) {
-			if constexpr (index < std::tuple_size_v<tuple_t>) {
-				using elem_t = std::tuple_element_t<index, tuple_t>;
-				if constexpr (has_strict_enum_check<elem_t>()) {
-					JSValue elem = JS_GetPropertyUint32(ctx, arr, static_cast<uint32_t>(index));
-					if (JS_IsException(elem)) {
-						extract_exception(ctx);
-						return false;
-					}
-					bool ok = check_single_parameter<elem_t>(ctx, elem, false);
-					JS_FreeValue(ctx, elem);
-					if (!ok) {
-						return false;
-					}
-				}
-				return check_tuple_enum_elements<index + 1, tuple_t>(ctx, arr);
-			} else {
-				return true;
-			}
-		}
 		template <typename type_t>
 		static bool check_single_parameter(JSContext* ctx, JSValueConst val, bool is_missing, JSClassID known_cid = JS_INVALID_CLASS_ID) {
 			using value_t = remove_cvref_t<type_t>;
@@ -3673,8 +3522,6 @@ namespace iris {
 				return JS_IsArrayBuffer(val) || JS_GetTypedArrayType(val) >= 0;
 			} else if constexpr (std::is_same_v<value_t, bool>) {
 				return JS_IsBool(val);
-			} else if constexpr (iris_is_string_enum_v<value_t>) {
-				return parse_enum_variable<value_t>(ctx, val).has_value();
 			} else if constexpr (std::is_integral_v<value_t> || std::is_enum_v<value_t>) {
 				return JS_IsNumber(val) || JS_IsBigInt(val);
 			} else if constexpr (std::is_floating_point_v<value_t>) {
@@ -3682,86 +3529,11 @@ namespace iris {
 			} else if constexpr (std::is_same_v<value_t, const char*> || std::is_same_v<value_t, char*> || std::is_same_v<value_t, std::string_view> || std::is_same_v<value_t, std::string>) {
 				return JS_IsString(val);
 			} else if constexpr (iris_is_tuple<value_t>::value) {
-				if (!JS_IsObject(val)) {
-					return false;
-				}
-				if constexpr (has_strict_enum_check<value_t>()) {
-					return check_tuple_enum_elements<0, value_t>(ctx, val);
-				}
-				return true;
+				return JS_IsObject(val);
 			} else if constexpr (iris_is_keyvalue<value_t>::value) {
-				if (!JS_IsObject(val)) {
-					return false;
-				}
-				if constexpr (has_strict_enum_check<typename value_t::base>()) {
-					return check_single_parameter<typename value_t::base>(ctx, val, false);
-				}
-				return true;
+				return JS_IsObject(val);
 			} else if constexpr (iris_is_iterable<value_t>::value) {
-				if (!JS_IsObject(val)) {
-					return false;
-				}
-				if constexpr (has_strict_enum_check<value_t>()) {
-					if constexpr (iris_is_map<value_t>::value) {
-						using key_type = typename value_t::key_type;
-						using mapped_type = typename value_t::mapped_type;
-						JSPropertyEnum* ptab = nullptr;
-						uint32_t plen = 0;
-						if (JS_GetOwnPropertyNames(ctx, &ptab, &plen, val, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
-							extract_exception(ctx);
-							return false;
-						}
-						bool ok = true;
-						for (uint32_t i = 0; i < plen; ++i) {
-							if constexpr (has_strict_enum_check<key_type>()) {
-								JSValue k = JS_AtomToValue(ctx, ptab[i].atom);
-								bool kok = check_single_parameter<key_type>(ctx, k, false);
-								JS_FreeValue(ctx, k);
-								if (!kok) {
-									ok = false;
-									break;
-								}
-							}
-							if constexpr (has_strict_enum_check<mapped_type>()) {
-								JSValue v = JS_GetProperty(ctx, val, ptab[i].atom);
-								if (JS_IsException(v)) {
-									extract_exception(ctx);
-									ok = false;
-									break;
-								}
-								bool vok = check_single_parameter<mapped_type>(ctx, v, false);
-								JS_FreeValue(ctx, v);
-								if (!vok) {
-									ok = false;
-									break;
-								}
-							}
-						}
-						JS_FreePropertyEnum(ctx, ptab, plen);
-						return ok;
-					} else {
-						using elem_type = typename value_t::value_type;
-						int64_t len = 0;
-						if (JS_GetLength(ctx, val, &len) != 0 || len < 0) {
-							extract_exception(ctx);
-							return false;
-						}
-						for (int64_t i = 0; i < len; ++i) {
-							JSValue elem = JS_GetPropertyInt64(ctx, val, i);
-							if (JS_IsException(elem)) {
-								extract_exception(ctx);
-								return false;
-							}
-							bool eok = check_single_parameter<elem_type>(ctx, elem, false);
-							JS_FreeValue(ctx, elem);
-							if (!eok) {
-								return false;
-							}
-						}
-						return true;
-					}
-				}
-				return true;
+				return JS_IsObject(val);
 			} else if constexpr (std::is_pointer_v<value_t>) {
 				using internal_type_t = remove_cvref_t<std::remove_pointer_t<value_t>>;
 				if (is_missing || JS_IsUndefined(val) || JS_IsNull(val)) {
@@ -4968,7 +4740,7 @@ namespace iris {
 					} else {
 						bool key_ok = check_single_parameter<key_t>(ctx, kv, false);
 						if (!key_ok) {
-							if constexpr (std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) {
+							if constexpr ((std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) || std::is_enum_v<key_t>) {
 								int64_t parsed = 0;
 								if (parse_int_atom(ctx, prop, parsed)) {
 									JS_FreeValue(ctx, kv);
@@ -5075,7 +4847,7 @@ namespace iris {
 						JS_FreeValue(ctx, kv);
 						return 0;
 					}
-					if constexpr (std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) {
+					if constexpr ((std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) || std::is_enum_v<key_t>) {
 						int64_t parsed = 0;
 						if (parse_int_atom(ctx, prop, parsed)) {
 							JS_FreeValue(ctx, kv);
@@ -5180,7 +4952,7 @@ namespace iris {
 						return -1;
 					}
 					JSValue kv = JS_AtomToValue(ctx, atom);
-					if constexpr (std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) {
+					if constexpr ((std::is_integral_v<key_t> && !std::is_same_v<key_t, bool>) || std::is_enum_v<key_t>) {
 						int64_t parsed = 0;
 						if (parse_int_atom(ctx, atom, parsed)) {
 							JS_FreeValue(ctx, kv);
@@ -5824,20 +5596,6 @@ namespace iris {
 					using elem_t = typename member_t::value_type;
 					int64_t len = 0;
 					if (JS_GetLength(ctx, val, &len) == 0) {
-						if constexpr (has_strict_enum_check<elem_t>()) {
-							for (int64_t i = 0; i < len; i++) {
-								JSValue elem = JS_GetPropertyInt64(ctx, val, i);
-								if (JS_IsException(elem)) {
-									extract_exception(ctx);
-									return throw_type_error(ctx, "error.parameter", "Unable to assign property, invalid element for %s.\n", get_js_name<member_t>());
-								}
-								bool ok = check_single_parameter<elem_t>(ctx, elem, false);
-								JS_FreeValue(ctx, elem);
-								if (!ok) {
-									return throw_type_error(ctx, "error.parameter", "Unable to assign property, invalid element for %s.\n", get_js_name<member_t>());
-								}
-							}
-						}
 						while (!member.empty()) {
 							member.pop();
 						}
@@ -5852,11 +5610,6 @@ namespace iris {
 						}
 					}
 				} else {
-					if constexpr (has_strict_enum_check<member_t>()) {
-						if (!check_single_parameter<member_t>(ctx, val, false)) {
-							return throw_type_error(ctx, "error.parameter", "Unable to assign property, invalid enum key or value for %s.\n", get_js_name<member_t>());
-						}
-					}
 					member = get_variable<member_t>(ctx, val);
 				}
 				return JS_UNDEFINED;

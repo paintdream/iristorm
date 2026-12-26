@@ -3713,7 +3713,6 @@ namespace iris {
 #if IRIS_HAS_ENUM_REFLECTION
 	// Compile-time enum reflection (C++17+, header-only, zero external dependencies).
 	// Specialize iris_enum_traits_t<MyEnum> to customize:
-	//   - static constexpr bool is_string = false;   // opt out of string binding (bind as integer)
 	//   - static constexpr bool is_flags = true;     // force bitmask mode (auto-detected if E|E -> E)
 	//   - static constexpr auto min = ...;           // custom linear scan lower bound
 	//   - static constexpr auto max = ...;           // custom linear scan upper bound
@@ -3727,11 +3726,6 @@ namespace iris {
 	};
 
 	namespace detail {
-		template <typename enum_t, typename = void>
-		struct iris_has_enum_is_string : std::false_type {};
-		template <typename enum_t>
-		struct iris_has_enum_is_string<enum_t, std::void_t<decltype(iris_enum_traits_t<enum_t>::is_string)>> : std::true_type {};
-
 		template <typename enum_t, typename = void>
 		struct iris_has_enum_is_flags : std::false_type {};
 		template <typename enum_t>
@@ -3894,17 +3888,6 @@ namespace iris {
 		template <typename enum_t, typename std::underlying_type_t<enum_t> raw_val>
 		constexpr std::string_view enum_value_name_at() noexcept {
 			return enum_value_name_v<enum_t, raw_val>;
-		}
-
-		template <typename enum_t>
-		constexpr bool enum_is_string_impl() noexcept {
-			if constexpr (!std::is_enum_v<enum_t>) {
-				return false;
-			} else if constexpr (iris_has_enum_is_string<enum_t>::value) {
-				return iris_enum_traits_t<enum_t>::is_string;
-			} else {
-				return true;
-			}
 		}
 
 		template <typename enum_t>
@@ -4135,9 +4118,6 @@ namespace iris {
 			return sv;
 		}
 	}
-
-	template <typename enum_t>
-	inline constexpr bool iris_is_string_enum_v = detail::enum_is_string_impl<std::remove_cv_t<std::remove_reference_t<enum_t>>>();
 
 	template <typename enum_t>
 	inline constexpr bool iris_is_flags_enum_v = detail::enum_is_flags_impl<std::remove_cv_t<std::remove_reference_t<enum_t>>>();

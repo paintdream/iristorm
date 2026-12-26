@@ -2683,26 +2683,27 @@ namespace iris {
 		static constexpr int min = 1000;
 		static constexpr int max = 1025;
 	};
-
-	template <>
-	struct iris_enum_traits_t<enum_test::int_enum_t> {
-		static constexpr bool is_string = false;
-	};
 }
 
 static void test_enum_binding(lua_t lua) {
 	using namespace enum_test;
 
+	// C++ compile-time enum reflection checks
+	IRIS_ASSERT(iris::iris_enum_name(color_t::Red) == "Red");
+	IRIS_ASSERT(iris::iris_enum_from_string<color_t>("Blue").value() == color_t::Blue);
+	IRIS_ASSERT(!iris::iris_enum_from_string<color_t>("blue").has_value());
+	IRIS_ASSERT(iris::iris_enum_to_string(perm_t::Read | perm_t::Admin).value() == "Read|Admin");
+	IRIS_ASSERT(iris::iris_enum_from_string<perm_t>("Write | Read").value() == (perm_t::Read | perm_t::Write));
+	IRIS_ASSERT(iris::iris_enum_name(sparse_code_t::CodeA) == "CodeA");
+	IRIS_ASSERT(iris::iris_enum_to_string(static_cast<raw_flags_t>(raw_flags_t::RawA | raw_flags_t::RawB)).value() == "RawA|RawB");
+
 	lua.set_global("echo_color", [](color_t c) -> color_t { return c; });
-	lua.set_global("invalid_color", []() -> color_t { return static_cast<color_t>(99); });
 	lua.set_global("echo_legacy", [](legacy_mode_t m) -> legacy_mode_t { return m; });
 	lua.set_global("echo_plain", [](unscoped_plain_t p) -> unscoped_plain_t { return p; });
 	lua.set_global("echo_perm", [](perm_t p) -> perm_t { return p; });
-	lua.set_global("invalid_perm", []() -> perm_t { return static_cast<perm_t>(1u << 10); });
 	lua.set_global("echo_big64", [](big_flags_t f) -> big_flags_t { return f; });
 	lua.set_global("echo_raw_flags", [](raw_flags_t f) -> raw_flags_t { return f; });
 	lua.set_global("echo_sparse", [](sparse_code_t s) -> sparse_code_t { return s; });
-	lua.set_global("echo_int_enum", [](int_enum_t e) -> int_enum_t { return e; });
 
 	lua.set_global("sum_color_map", [](std::map<color_t, int> m) -> std::map<color_t, int> {
 		for (auto& kv : m) {
@@ -2716,9 +2717,6 @@ static void test_enum_binding(lua_t lua) {
 	lua.set_global("echo_color_vec", [](std::vector<color_t> v) -> std::vector<color_t> {
 		return v;
 	});
-	lua.set_global("echo_perm_vec", [](std::vector<perm_t> v) -> std::vector<perm_t> {
-		return v;
-	});
 	lua.set_global("echo_enum_tuple", [](std::tuple<color_t, perm_t> t) -> std::tuple<color_t, perm_t> {
 		return t;
 	});
@@ -2730,206 +2728,107 @@ static void test_enum_binding(lua_t lua) {
 	holder->palette = { color_t::Red, color_t::Blue };
 	lua.set_global("enum_holder", holder);
 	lua.set_global("Color", lua.make_enum<color_t>());
-	lua.set_global("ColorList", lua.make_enum_list<color_t>());
+	lua.set_global("LegacyMode", lua.make_enum<legacy_mode_t>());
+	lua.set_global("Plain", lua.make_enum<unscoped_plain_t>());
 	lua.set_global("Perm", lua.make_enum<perm_t>());
-	lua.set_global("PermList", lua.make_enum_list<perm_t>());
-	lua.set_global("IntEnum", lua.make_enum<int_enum_t>());
-	lua.set_global("IntEnumList", lua.make_enum_list<int_enum_t>());
+	lua.set_global("BigFlags", lua.make_enum<big_flags_t>());
+	lua.set_global("RawFlags", lua.make_enum<raw_flags_t>());
+	lua.set_global("SparseCode", lua.make_enum<sparse_code_t>());
 
-	// C++ ref_t get/set with enum keys
+	// C++ ref_t get/set with enum keys (bound as integers)
 	auto tbl = lua.make_table([](lua_t) {});
 	tbl.set(lua, color_t::Green, 42);
 	tbl.set(lua, perm_t::Read | perm_t::Admin, "ok");
 	IRIS_ASSERT(tbl.get<int>(lua, color_t::Green).value() == 42);
-	IRIS_ASSERT(tbl.get<int>(lua, "Green").value() == 42);
+	IRIS_ASSERT(tbl.get<int>(lua, 1).value() == 42);
 	IRIS_ASSERT(tbl.get<std::string>(lua, perm_t::Read | perm_t::Admin).value() == "ok");
-	IRIS_ASSERT(tbl.get<std::string>(lua, "Read|Admin").value() == "ok");
+	IRIS_ASSERT(tbl.get<std::string>(lua, static_cast<int>(perm_t::Read | perm_t::Admin)).value() == "ok");
 	lua.deref(std::move(tbl));
 
 	auto res = lua.call<void>(lua.load(R"lua(
-		-- 1. Basic scoped enum: strict string round-trip
-		assert(echo_color("Red") == "Red")
-		assert(echo_color("Green") == "Green")
-		assert(echo_color("Blue") == "Blue")
-		assert(invalid_color() == nil)
-
-		-- Strict rejection: case mismatch, spaces, unknown, numbers, tables, nil
-		assert(not pcall(echo_color, "red"))
-		assert(not pcall(echo_color, "RED"))
-		assert(not pcall(echo_color, " Red"))
-		assert(not pcall(echo_color, "Red "))
-		assert(not pcall(echo_color, "Yellow"))
-		assert(not pcall(echo_color, ""))
-		assert(not pcall(echo_color, 0))
-		assert(not pcall(echo_color, 1))
-		assert(not pcall(echo_color, true))
-		assert(not pcall(echo_color, { "Red" }))
-		assert(not pcall(echo_color, nil))
-
-		-- 2. Unscoped enums (negative and non-fixed)
-		assert(echo_legacy("LegacyNeg") == "LegacyNeg")
-		assert(echo_legacy("LegacyZero") == "LegacyZero")
-		assert(echo_legacy("LegacyPos") == "LegacyPos")
-		assert(not pcall(echo_legacy, -3))
-		assert(not pcall(echo_legacy, "legacyneg"))
-
-		assert(echo_plain("PlainA") == "PlainA")
-		assert(echo_plain("PlainC") == "PlainC")
-		assert(not pcall(echo_plain, 0))
-		assert(not pcall(echo_plain, "PlainD"))
-
-		-- 3. Bitmask enum (Option C: "A | B" string + string array table)
-		assert(echo_perm("None") == "None")
-		assert(echo_perm("") == "None")
-		assert(echo_perm({}) == "None")
-		assert(echo_perm("Read") == "Read")
-		assert(echo_perm("Read|Write") == "Read|Write")
-		assert(echo_perm(" Write | Read ") == "Read|Write")
-		assert(echo_perm("ReadWrite | Exec | Admin | HighBit") == "Read|Write|Exec|Admin|HighBit")
-		assert(echo_perm({ "HighBit", "Read", "Admin" }) == "Read|Admin|HighBit")
-		assert(echo_perm({ "Read | Write", "Exec" }) == "Read|Write|Exec")
-		assert(invalid_perm() == nil)
-
-		-- Bitmask strict rejections
-		assert(not pcall(echo_perm, 0))
-		assert(not pcall(echo_perm, 1))
-		assert(not pcall(echo_perm, "read"))
-		assert(not pcall(echo_perm, "Read|Unknown"))
-		assert(not pcall(echo_perm, "|"))
-		assert(not pcall(echo_perm, "Read|"))
-		assert(not pcall(echo_perm, "|Write"))
-		assert(not pcall(echo_perm, "Read||Write"))
-		assert(not pcall(echo_perm, "Read | | Write"))
-		assert(not pcall(echo_perm, "   "))
-		assert(not pcall(echo_perm, { "Read", "bad" }))
-		assert(not pcall(echo_perm, { "Read", 1 }))
-		assert(not pcall(echo_perm, { "Read", "" }))
-		assert(not pcall(echo_perm, { a = "Read" }))
-		assert(not pcall(echo_perm, { [1] = "Read", [3] = "Write" }))
-
-		-- 4. 64-bit bitmask without 0 enumerator
-		assert(echo_big64("") == "")
-		assert(echo_big64({}) == "")
-		assert(echo_big64("Low | Top63") == "Low|Top63")
-		assert(echo_big64({ "Top63", "Low" }) == "Low|Top63")
-		assert(not pcall(echo_big64, "None"))
-		assert(not pcall(echo_big64, 1))
-
-		-- 5. Explicit traits: is_flags, custom min/max, is_string=false opt-out
-		assert(echo_raw_flags("RawB | RawA") == "RawA|RawB")
-		assert(echo_raw_flags({ "RawA", "RawB" }) == "RawA|RawB")
-		assert(echo_sparse("CodeA") == "CodeA")
-		assert(echo_sparse("CodeB") == "CodeB")
-		assert(not pcall(echo_sparse, 1000))
-		assert(echo_int_enum(10) == 10)
-		assert(echo_int_enum(20) == 20)
-		assert(not pcall(echo_int_enum, "First"))
-
-		-- 6. Maps, vectors, tuples with enum keys & values
-		local m = sum_color_map({ Red = 1, Blue = 5 })
-		assert(m.Red == 2 and m.Blue == 6)
-		assert(not pcall(sum_color_map, { Red = 1, InvalidColor = 2 }))
-		assert(not pcall(sum_color_map, { [0] = 1 }))
-
-		local pm = echo_perm_map({ ["Write | Read"] = "rw", Admin = "adm" })
-		assert(pm["Read|Write"] == "rw" and pm["Admin"] == "adm")
-		assert(not pcall(echo_perm_map, { ["Read|Bad"] = "x" }))
-
-		local cv = echo_color_vec({ "Red", "Green", "Blue" })
-		assert(#cv == 3 and cv[1] == "Red" and cv[2] == "Green" and cv[3] == "Blue")
-		assert(not pcall(echo_color_vec, { "Red", "Bad" }))
-		assert(not pcall(echo_color_vec, { "Red", 1 }))
-
-		local pv = echo_perm_vec({ "Read | Write", { "Exec", "Admin" } })
-		assert(#pv == 2 and pv[1] == "Read|Write" and pv[2] == "Exec|Admin")
-		assert(not pcall(echo_perm_vec, { "Read", "Bad" }))
-
-		local tup = echo_enum_tuple({ "Green", { "Read", "Exec" } })
-		assert(tup[1] == "Green" and tup[2] == "Read|Exec")
-		assert(not pcall(echo_enum_tuple, { "Bad", "Read" }))
-		assert(not pcall(echo_enum_tuple, { "Green", "Bad" }))
-
-		-- 7. Object properties & proxy_view_t with enum keys & values
-		assert(enum_holder.color == "Red")
-		enum_holder.color = "Blue"
-		assert(enum_holder.color == "Blue")
-		assert(not pcall(function() enum_holder.color = "Bad" end))
-		assert(not pcall(function() enum_holder.color = 0 end))
-		assert(enum_holder.color == "Blue")
-
-		enum_holder.perm = { "Read", "HighBit" }
-		assert(enum_holder.perm == "Read|HighBit")
-		enum_holder.perm = "Exec | Write"
-		assert(enum_holder.perm == "Write|Exec")
-		assert(not pcall(function() enum_holder.perm = "Write|Bad" end))
-		assert(enum_holder.perm == "Write|Exec")
-
-		-- Map proxy with enum key
-		assert(enum_holder.color_scores["Red"] == 10)
-		assert(enum_holder.color_scores["Green"] == nil)
-		assert(enum_holder.color_scores["InvalidKey"] == nil)
-		enum_holder.color_scores["Green"] = 25
-		assert(enum_holder.color_scores["Green"] == 25)
-		assert(not pcall(function() enum_holder.color_scores["InvalidKey"] = 5 end))
-		assert(not pcall(function() enum_holder.color_scores[0] = 5 end))
-
-		-- Map proxy with bitmask enum key
-		assert(enum_holder.perm_scores["Read|Write"] == 77)
-		assert(enum_holder.perm_scores[" Write | Read "] == 77)
-		enum_holder.perm_scores["Admin | Exec"] = 99
-		assert(enum_holder.perm_scores["Exec|Admin"] == 99)
-		assert(not pcall(function() enum_holder.perm_scores["Read|Bad"] = 1 end))
-
-		-- Whole-container property assignment validates enum keys/values
-		enum_holder.color_scores = { Blue = 88 }
-		assert(enum_holder.color_scores["Blue"] == 88 and enum_holder.color_scores["Red"] == nil)
-		assert(not pcall(function() enum_holder.color_scores = { Bad = 1 } end))
-		assert(enum_holder.color_scores["Blue"] == 88)
-
-		-- Sequence proxy with enum elements
-		assert(enum_holder.palette[1] == "Red" and enum_holder.palette[2] == "Blue")
-		enum_holder.palette[2] = "Green"
-		assert(enum_holder.palette[2] == "Green")
-		assert(not pcall(function() enum_holder.palette[2] = "Bad" end))
-		getmetatable(enum_holder.palette).push_back(enum_holder.palette, "Blue")
-		assert(#enum_holder.palette == 3 and enum_holder.palette[3] == "Blue")
-		assert(not pcall(function() getmetatable(enum_holder.palette).push_back(enum_holder.palette, "Bad") end))
-
-		-- 8. make_enum and make_enum_list (read-only lookup table and ordered list)
-		assert(Color.Red == "Red" and Color.Green == "Green" and Color.Blue == "Blue")
+		-- 1. make_enum read-only string:int lookup tables
+		assert(Color.Red == 0 and Color.Green == 1 and Color.Blue == 2)
 		assert(Color.NonExistent == nil)
+		assert(echo_color(Color.Red) == Color.Red)
 		assert(echo_color(Color.Green) == Color.Green)
+		assert(echo_color(Color.Blue) == Color.Blue)
+		assert(not pcall(echo_color, "Red"))
+		assert(not pcall(echo_color, nil))
+		assert(not pcall(echo_color, true))
+
 		local seen = {}
 		local count = 0
 		for k, v in pairs(Color) do
 			seen[k] = v
 			count = count + 1
 		end
-		assert(count == 3 and seen.Red == "Red" and seen.Green == "Green" and seen.Blue == "Blue")
-		assert(not pcall(function() Color.Red = "Hacked" end))
-		assert(not pcall(function() Color.Yellow = "Yellow" end))
-		assert(Color.Red == "Red" and Color.Yellow == nil)
+		assert(count == 3 and seen.Red == 0 and seen.Green == 1 and seen.Blue == 2)
+		assert(not pcall(function() Color.Red = 99 end))
+		assert(not pcall(function() Color.Yellow = 3 end))
+		assert(Color.Red == 0 and Color.Yellow == nil)
 
-		assert(#ColorList == 3)
-		assert(ColorList[1] == "Red" and ColorList[2] == "Green" and ColorList[3] == "Blue")
-		local collected = {}
-		for i, v in ipairs(ColorList) do
-			collected[i] = v
-		end
-		assert(#collected == 3 and collected[1] == "Red" and collected[2] == "Green" and collected[3] == "Blue")
-		assert(not pcall(function() ColorList[1] = "Hacked" end))
-		assert(not pcall(function() ColorList[4] = "Yellow" end))
-		assert(#ColorList == 3 and ColorList[1] == "Red")
+		-- 2. Unscoped enums (negative and non-fixed)
+		assert(LegacyMode.LegacyNeg == -3 and LegacyMode.LegacyZero == 0 and LegacyMode.LegacyPos == 7)
+		assert(echo_legacy(LegacyMode.LegacyNeg) == -3)
+		assert(echo_legacy(LegacyMode.LegacyPos) == 7)
+		assert(Plain.PlainA == 0 and Plain.PlainB == 1 and Plain.PlainC == 2)
+		assert(echo_plain(Plain.PlainC) == 2)
 
-		assert(Perm.None == "None" and Perm.Read == "Read" and Perm.HighBit == "HighBit")
-		assert(Perm.ReadWrite == "Read|Write")
-		assert(echo_perm(Perm.ReadWrite) == Perm.ReadWrite)
-		assert(#PermList == 7 and PermList[1] == "None" and PermList[2] == "Read")
-		assert(not pcall(function() Perm.Read = "X" end))
+		-- 3. Bitmask enums (integer values, native bitwise ops)
+		assert(Perm.None == 0 and Perm.Read == 1 and Perm.Write == 2 and Perm.Exec == 4)
+		assert(Perm.ReadWrite == (Perm.Read | Perm.Write))
+		assert(Perm.Admin == (1 << 16) and Perm.HighBit == (1 << 31))
+		assert(echo_perm(Perm.Read | Perm.Exec | Perm.Admin) == (Perm.Read | Perm.Exec | Perm.Admin))
+		assert(not pcall(function() Perm.Read = 99 end))
 
-		assert(IntEnum.First == 10 and IntEnum.Second == 20)
-		assert(#IntEnumList == 2 and IntEnumList[1] == 10 and IntEnumList[2] == 20)
-		assert(not pcall(function() IntEnum.First = 99 end))
+		-- 4. 64-bit bitmask & explicit traits (is_flags, custom min/max)
+		assert(BigFlags.Low == 1 and BigFlags.Top63 == (1 << 63))
+		assert(echo_big64(BigFlags.Low | BigFlags.Top63) == (BigFlags.Low | BigFlags.Top63))
+		assert(RawFlags.RawA == 1 and RawFlags.RawB == 8)
+		assert(echo_raw_flags(RawFlags.RawA | RawFlags.RawB) == 9)
+		assert(SparseCode.CodeA == 1000 and SparseCode.CodeB == 1020)
+		assert(echo_sparse(SparseCode.CodeA) == 1000)
+
+		-- 5. Maps, vectors, tuples with enum keys & values
+		local m = sum_color_map({ [Color.Red] = 1, [Color.Blue] = 5 })
+		assert(m[Color.Red] == 2 and m[Color.Blue] == 6)
+
+		local pm = echo_perm_map({ [Perm.ReadWrite] = "rw", [Perm.Admin] = "adm" })
+		assert(pm[Perm.Read | Perm.Write] == "rw" and pm[Perm.Admin] == "adm")
+
+		local cv = echo_color_vec({ Color.Red, Color.Green, Color.Blue })
+		assert(#cv == 3 and cv[1] == Color.Red and cv[2] == Color.Green and cv[3] == Color.Blue)
+
+		local tup = echo_enum_tuple({ Color.Green, Perm.Read | Perm.Exec })
+		assert(tup[1] == Color.Green and tup[2] == (Perm.Read | Perm.Exec))
+
+		-- 6. Object properties & proxy_view_t with enum keys & values
+		assert(enum_holder.color == Color.Red)
+		enum_holder.color = Color.Blue
+		assert(enum_holder.color == Color.Blue)
+		assert(not pcall(function() enum_holder.color = "Blue" end))
+		assert(enum_holder.color == Color.Blue)
+
+		enum_holder.perm = Perm.Read | Perm.HighBit
+		assert(enum_holder.perm == (Perm.Read | Perm.HighBit))
+
+		assert(enum_holder.color_scores[Color.Red] == 10)
+		assert(enum_holder.color_scores[Color.Green] == nil)
+		enum_holder.color_scores[Color.Green] = 25
+		assert(enum_holder.color_scores[Color.Green] == 25)
+
+		assert(enum_holder.perm_scores[Perm.ReadWrite] == 77)
+		enum_holder.perm_scores[Perm.Admin | Perm.Exec] = 99
+		assert(enum_holder.perm_scores[Perm.Exec | Perm.Admin] == 99)
+
+		enum_holder.color_scores = { [Color.Blue] = 88 }
+		assert(enum_holder.color_scores[Color.Blue] == 88 and enum_holder.color_scores[Color.Red] == nil)
+
+		assert(enum_holder.palette[1] == Color.Red and enum_holder.palette[2] == Color.Blue)
+		enum_holder.palette[2] = Color.Green
+		assert(enum_holder.palette[2] == Color.Green)
+		getmetatable(enum_holder.palette).push_back(enum_holder.palette, Color.Blue)
+		assert(#enum_holder.palette == 3 and enum_holder.palette[3] == Color.Blue)
 	)lua").value());
 	if (!res) {
 		fprintf(stderr, "test_enum_binding error: %s\n", res.message.c_str());
