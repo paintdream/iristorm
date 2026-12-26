@@ -2800,6 +2800,15 @@ namespace iris {
 		struct has_js_exotic_methods<type_t, iris_void_t<decltype(iris_quickjs_traits_t<type_t>::type::js_exotic_methods())>> : std::true_type {};
 
 		template <typename type_t>
+		static const JSClassExoticMethods* get_exotic_methods() noexcept {
+			if constexpr (has_js_exotic_methods<type_t>::value) {
+				return iris_quickjs_traits_t<type_t>::type::js_exotic_methods();
+			} else {
+				return nullptr;
+			}
+		}
+
+		template <typename type_t>
 		static const object_vtable_t& get_object_vtable() noexcept {
 			static const object_vtable_t vtable = {
 				&typed_finalize<type_t>,
@@ -2808,13 +2817,7 @@ namespace iris {
 				&typed_copy_construct<type_t>,
 				&typed_move_construct<type_t>,
 				&typed_view_construct<type_t>,
-				[]() noexcept -> const JSClassExoticMethods* {
-					if constexpr (has_js_exotic_methods<type_t>::value) {
-						return iris_quickjs_traits_t<type_t>::type::js_exotic_methods();
-					} else {
-						return nullptr;
-					}
-				}()
+				get_exotic_methods<type_t>()
 			};
 			return vtable;
 		}
@@ -3552,10 +3555,15 @@ namespace iris {
 					return has_strict_enum_check<typename value_t::value_type>();
 				}
 			} else if constexpr (iris_is_tuple<value_t>::value) {
-				return has_strict_enum_tuple<value_t>(std::make_index_sequence<std::tuple_size_v<value_t>>{});
+				return has_strict_enum_tuple_entry<value_t>();
 			} else {
 				return false;
 			}
+		}
+
+		template <typename tuple_t>
+		static constexpr bool has_strict_enum_tuple_entry() noexcept {
+			return has_strict_enum_tuple<tuple_t>(std::make_index_sequence<std::tuple_size<tuple_t>::value>{});
 		}
 
 		template <typename tuple_t, size_t... I>

@@ -58,6 +58,9 @@ extern "C" {
 #include <malloc.h>
 #define alloca _alloca
 #define ssize_t ptrdiff_t
+#if _MSC_VER < 1928 && !defined(__cplusplus)
+#define _Alignas(x) __declspec(align(x))
+#endif
 #endif
 #if defined(__APPLE__)
 #include <malloc/malloc.h>

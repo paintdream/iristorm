@@ -3722,8 +3722,8 @@ namespace iris {
 
 	template <typename enum_t>
 	struct iris_enum_entry_t {
-		enum_t value;
-		std::string_view name;
+		enum_t value{};
+		std::string_view name{};
 	};
 
 	namespace detail {
@@ -3754,6 +3754,35 @@ namespace iris {
 			std::is_enum_v<enum_t> &&
 			std::is_same_v<decltype(std::declval<enum_t>() | std::declval<enum_t>()), enum_t>
 		>> : std::true_type {};
+
+		constexpr size_t enum_sv_find(std::string_view haystack, std::string_view needle, size_t pos = 0) noexcept {
+			if (needle.empty()) {
+				return pos <= haystack.size() ? pos : std::string_view::npos;
+			}
+			if (pos >= haystack.size() || needle.size() > haystack.size() - pos) {
+				return std::string_view::npos;
+			}
+			const size_t last = haystack.size() - needle.size();
+			for (size_t i = pos; i <= last; ++i) {
+				size_t j = 0;
+				while (j < needle.size() && haystack[i + j] == needle[j]) {
+					++j;
+				}
+				if (j == needle.size()) {
+					return i;
+				}
+			}
+			return std::string_view::npos;
+		}
+
+		constexpr size_t enum_sv_find(std::string_view haystack, char ch, size_t pos = 0) noexcept {
+			for (size_t i = pos; i < haystack.size(); ++i) {
+				if (haystack[i] == ch) {
+					return i;
+				}
+			}
+			return std::string_view::npos;
+		}
 
 		constexpr bool enum_is_ident_start(char c) noexcept {
 			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -3799,39 +3828,54 @@ namespace iris {
 #endif
 #endif
 #endif
-		template <auto V>
+		template <typename enum_t, enum_t V>
 		constexpr std::string_view enum_value_name_probe() noexcept {
 #if defined(_MSC_VER) && !defined(__clang__)
-			constexpr std::string_view sig = __FUNCSIG__;
-			constexpr std::string_view prefix = "enum_value_name_probe<";
-			const size_t start = sig.find(prefix);
+			constexpr std::string_view sig(__FUNCSIG__, sizeof(__FUNCSIG__) - 1);
+			constexpr std::string_view prefix("enum_value_name_probe<", sizeof("enum_value_name_probe<") - 1);
+			const size_t start = enum_sv_find(sig, prefix);
 			if (start == std::string_view::npos) {
 				return {};
 			}
-			const size_t val_start = start + prefix.size();
-			const size_t paren = sig.rfind('(');
-			if (paren == std::string_view::npos || paren <= val_start) {
+			const size_t args_start = start + prefix.size();
+			size_t depth = 0;
+			size_t val_start = std::string_view::npos;
+			size_t val_end = std::string_view::npos;
+			for (size_t i = args_start; i < sig.size(); ++i) {
+				const char c = sig[i];
+				if (c == '<') {
+					++depth;
+				} else if (c == '>') {
+					if (depth == 0) {
+						val_end = i;
+						break;
+					}
+					--depth;
+				} else if (c == ',' && depth == 0 && val_start == std::string_view::npos) {
+					val_start = i + 1;
+				}
+			}
+			if (val_start == std::string_view::npos || val_end == std::string_view::npos || val_end <= val_start) {
 				return {};
 			}
-			const size_t val_end = sig.rfind('>', paren);
-			if (val_end == std::string_view::npos || val_end <= val_start) {
-				return {};
+			while (val_start < val_end && (sig[val_start] == ' ' || sig[val_start] == '\t')) {
+				++val_start;
 			}
 			return enum_extract_ident(sig.substr(val_start, val_end - val_start));
 #elif defined(__GNUC__) || defined(__clang__)
-			constexpr std::string_view sig = __PRETTY_FUNCTION__;
-			const size_t bracket = sig.find('[');
+			constexpr std::string_view sig(__PRETTY_FUNCTION__, sizeof(__PRETTY_FUNCTION__) - 1);
+			const size_t bracket = enum_sv_find(sig, '[');
 			if (bracket == std::string_view::npos) {
 				return {};
 			}
-			constexpr std::string_view marker = "V = ";
-			const size_t mark = sig.find(marker, bracket);
+			constexpr std::string_view marker("V = ", sizeof("V = ") - 1);
+			const size_t mark = enum_sv_find(sig, marker, bracket);
 			if (mark == std::string_view::npos) {
 				return {};
 			}
 			const size_t val_start = mark + marker.size();
-			size_t val_end = sig.find(';', val_start);
-			const size_t close = sig.find(']', val_start);
+			size_t val_end = enum_sv_find(sig, ';', val_start);
+			const size_t close = enum_sv_find(sig, ']', val_start);
 			if (val_end == std::string_view::npos || (close != std::string_view::npos && close < val_end)) {
 				val_end = close;
 			}
@@ -3845,8 +3889,11 @@ namespace iris {
 		}
 
 		template <typename enum_t, typename std::underlying_type_t<enum_t> raw_val>
+		inline constexpr std::string_view enum_value_name_v = enum_value_name_probe<enum_t, static_cast<enum_t>(raw_val)>();
+
+		template <typename enum_t, typename std::underlying_type_t<enum_t> raw_val>
 		constexpr std::string_view enum_value_name_at() noexcept {
-			return enum_value_name_probe<static_cast<enum_t>(raw_val)>();
+			return enum_value_name_v<enum_t, raw_val>;
 		}
 
 		template <typename enum_t>
@@ -3935,14 +3982,28 @@ namespace iris {
 			}
 		}
 
+		template <typename underlying_t>
+		constexpr underlying_t enum_add_offset(underlying_t min_val, size_t offset) noexcept {
+			using unsigned_t = std::make_unsigned_t<underlying_t>;
+			if constexpr (std::is_signed_v<underlying_t>) {
+				if (min_val < 0) {
+					const unsigned_t neg_dist = static_cast<unsigned_t>(-(min_val + 1)) + static_cast<unsigned_t>(1);
+					if (offset < neg_dist) {
+						return static_cast<underlying_t>(-static_cast<underlying_t>(neg_dist - static_cast<unsigned_t>(offset) - static_cast<unsigned_t>(1)) - 1);
+					}
+					return static_cast<underlying_t>(static_cast<unsigned_t>(offset) - neg_dist);
+				}
+			}
+			return static_cast<underlying_t>(static_cast<unsigned_t>(min_val) + static_cast<unsigned_t>(offset));
+		}
+
 		template <typename enum_t, typename std::underlying_type_t<enum_t> min_val, size_t... I>
 		constexpr auto enum_probe_linear(std::index_sequence<I...>) noexcept {
 			using underlying_t = std::underlying_type_t<enum_t>;
-			using unsigned_t = std::make_unsigned_t<underlying_t>;
 			return std::array<iris_enum_entry_t<enum_t>, sizeof...(I)>{
 				iris_enum_entry_t<enum_t>{
-					static_cast<enum_t>(static_cast<underlying_t>(static_cast<unsigned_t>(min_val) + static_cast<unsigned_t>(I))),
-					enum_value_name_at<enum_t, static_cast<underlying_t>(static_cast<unsigned_t>(min_val) + static_cast<unsigned_t>(I))>()
+					static_cast<enum_t>(enum_add_offset<underlying_t>(min_val, I)),
+					enum_value_name_at<enum_t, enum_add_offset<underlying_t>(min_val, I)>()
 				}...
 			};
 		}

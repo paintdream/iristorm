@@ -3325,10 +3325,15 @@ namespace iris {
 					return has_strict_enum_check<typename value_t::value_type>();
 				}
 			} else if constexpr (iris_is_tuple<value_t>::value) {
-				return has_strict_enum_tuple<value_t>(std::make_index_sequence<std::tuple_size_v<value_t>>{});
+				return has_strict_enum_tuple_entry<value_t>();
 			} else {
 				return false;
 			}
+		}
+
+		template <typename tuple_t>
+		static constexpr bool has_strict_enum_tuple_entry() noexcept {
+			return has_strict_enum_tuple<tuple_t>(std::make_index_sequence<std::tuple_size<tuple_t>::value>{});
 		}
 
 		template <typename tuple_t, size_t... I>
@@ -3676,6 +3681,95 @@ namespace iris {
 			}
 		}
 
+		template <typename container_t>
+		static bool check_iterable_enum_elements(lua_State* L, int var_index) {
+			stack_guard_t guard(L);
+			lua_pushvalue(L, var_index);
+			int tbl_idx = lua_gettop(L);
+			bool ok = true;
+			if constexpr (iris_is_map<container_t>::value) {
+				using key_type = typename container_t::key_type;
+				using mapped_type = typename container_t::mapped_type;
+				lua_pushnil(L);
+				lua_checkstack(L, 4);
+				while (lua_next(L, tbl_idx) != 0) {
+					if constexpr (has_strict_enum_check<key_type>()) {
+						if (!check_required_parameters<key_type>(L, 0, 0, false, lua_absindex(L, -2), false)) {
+							ok = false;
+							lua_pop(L, 2);
+							break;
+						}
+					}
+					if constexpr (has_strict_enum_check<mapped_type>()) {
+						if (!check_required_parameters<mapped_type>(L, 0, 0, false, lua_absindex(L, -1), false)) {
+							ok = false;
+							lua_pop(L, 2);
+							break;
+						}
+					}
+					lua_pop(L, 1);
+				}
+			} else {
+				using elem_type = typename container_t::value_type;
+				size_t size = static_cast<size_t>(lua_rawlen(L, tbl_idx));
+				for (size_t i = 0; i < size; i++) {
+					lua_rawgeti(L, tbl_idx, static_cast<int>(i) + 1);
+					if (!check_required_parameters<elem_type>(L, 0, 0, false, lua_gettop(L), false)) {
+						ok = false;
+						lua_pop(L, 1);
+						break;
+					}
+					lua_pop(L, 1);
+				}
+			}
+			lua_pop(L, 1);
+			return ok;
+		}
+
+		template <typename tuple_t>
+		static bool check_tuple_parameter(lua_State* L, int var_index) {
+			if (!lua_istable(L, var_index)) {
+				return false;
+			}
+			if constexpr (has_strict_enum_check<tuple_t>()) {
+				stack_guard_t guard(L);
+				lua_pushvalue(L, var_index);
+				bool ok = check_tuple_enum_elements<0, tuple_t>(L, lua_gettop(L));
+				lua_pop(L, 1);
+				return ok;
+			} else {
+				return true;
+			}
+		}
+
+		template <typename keyvalue_t>
+		static bool check_keyvalue_parameter(lua_State* L, int var_index) {
+			if (!lua_istable(L, var_index)) {
+				return false;
+			}
+			if constexpr (has_strict_enum_check<typename keyvalue_t::base>()) {
+				stack_guard_t guard(L);
+				lua_pushvalue(L, var_index);
+				bool ok = check_required_parameters<typename keyvalue_t::base>(L, 0, 0, false, lua_gettop(L), false);
+				lua_pop(L, 1);
+				return ok;
+			} else {
+				return true;
+			}
+		}
+
+		template <typename container_t>
+		static bool check_iterable_parameter(lua_State* L, int var_index) {
+			if (!lua_istable(L, var_index)) {
+				return false;
+			}
+			if constexpr (has_strict_enum_check<container_t>()) {
+				return check_iterable_enum_elements<container_t>(L, var_index);
+			} else {
+				return true;
+			}
+		}
+
 		template <typename type_t, typename... args_t>
 		static bool check_required_parameters(lua_State* L, int env_count, int up_base, bool use_this, int index, bool throw_error) {
 			using value_t = remove_cvref_t<type_t>;
@@ -3721,70 +3815,11 @@ namespace iris {
 			} else if constexpr (std::is_same_v<value_t, std::string_view> || std::is_same_v<value_t, std::string>) {
 				check_result = (lua_type(L, var_index) == LUA_TSTRING);
 			} else if constexpr (iris_is_tuple<value_t>::value) {
-				check_result = lua_istable(L, var_index);
-				if constexpr (has_strict_enum_check<value_t>()) {
-					if (check_result) {
-						stack_guard_t guard(L);
-						lua_pushvalue(L, var_index);
-						check_result = check_tuple_enum_elements<0, value_t>(L, lua_gettop(L));
-						lua_pop(L, 1);
-					}
-				}
+				check_result = check_tuple_parameter<value_t>(L, var_index);
 			} else if constexpr (iris_is_keyvalue<value_t>::value) {
-				check_result = lua_istable(L, var_index);
-				if constexpr (has_strict_enum_check<typename value_t::base>()) {
-					if (check_result) {
-						stack_guard_t guard(L);
-						lua_pushvalue(L, var_index);
-						check_result = check_required_parameters<typename value_t::base>(L, 0, 0, false, lua_gettop(L), false);
-						lua_pop(L, 1);
-					}
-				}
+				check_result = check_keyvalue_parameter<value_t>(L, var_index);
 			} else if constexpr (iris_is_iterable<value_t>::value) {
-				check_result = lua_istable(L, var_index);
-				if constexpr (has_strict_enum_check<value_t>()) {
-					if (check_result) {
-						stack_guard_t guard(L);
-						lua_pushvalue(L, var_index);
-						int tbl_idx = lua_gettop(L);
-						if constexpr (iris_is_map<value_t>::value) {
-							using key_type = typename value_t::key_type;
-							using mapped_type = typename value_t::mapped_type;
-							lua_pushnil(L);
-							lua_checkstack(L, 4);
-							while (lua_next(L, tbl_idx) != 0) {
-								if constexpr (has_strict_enum_check<key_type>()) {
-									if (!check_required_parameters<key_type>(L, 0, 0, false, lua_absindex(L, -2), false)) {
-										check_result = false;
-										lua_pop(L, 2);
-										break;
-									}
-								}
-								if constexpr (has_strict_enum_check<mapped_type>()) {
-									if (!check_required_parameters<mapped_type>(L, 0, 0, false, lua_absindex(L, -1), false)) {
-										check_result = false;
-										lua_pop(L, 2);
-										break;
-									}
-								}
-								lua_pop(L, 1);
-							}
-						} else {
-							using elem_type = typename value_t::value_type;
-							size_t size = static_cast<size_t>(lua_rawlen(L, tbl_idx));
-							for (size_t i = 0; i < size; i++) {
-								lua_rawgeti(L, tbl_idx, static_cast<int>(i) + 1);
-								if (!check_required_parameters<elem_type>(L, 0, 0, false, lua_gettop(L), false)) {
-									check_result = false;
-									lua_pop(L, 1);
-									break;
-								}
-								lua_pop(L, 1);
-							}
-						}
-						lua_pop(L, 1);
-					}
-				}
+				check_result = check_iterable_parameter<value_t>(L, var_index);
 			} else if constexpr (std::is_pointer_v<value_t>) {
 				using internal_type_t = remove_cvref_t<std::remove_pointer_t<value_t>>;
 				if (lua_isnoneornil(L, var_index)) {

@@ -5,7 +5,12 @@ SET (STDLIB stdc++)
 
 ENABLE_TESTING ()
 
-OPTION (ENABLE_COROUTINE "Enable Iristorm Coroutine support" ON)
+IF (MSVC AND MSVC_VERSION LESS 1928)
+	SET (IRIS_DEFAULT_ENABLE_COROUTINE OFF)
+ELSE ()
+	SET (IRIS_DEFAULT_ENABLE_COROUTINE ON)
+ENDIF ()
+OPTION (ENABLE_COROUTINE "Enable Iristorm Coroutine support" ${IRIS_DEFAULT_ENABLE_COROUTINE})
 OPTION (ENABLE_LUA "Enable Lua Binding support" ON)
 OPTION (ENABLE_QUICKJS "Enable QuickJS Binding support" ON)
 OPTION (ENABLE_ASAN "Enable Address Sanitizer" OFF)
@@ -274,8 +279,13 @@ IF (ENABLE_QUICKJS)
 			TARGET_COMPILE_DEFINITIONS (iris_quickjs_core PRIVATE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0601)
 		ENDIF (WIN32)
 		IF (MSVC)
+			IF (MSVC_VERSION GREATER_EQUAL 1935)
+				TARGET_COMPILE_OPTIONS (iris_quickjs_core PRIVATE /experimental:c11atomics)
+			ELSE ()
+				# MSVC toolsets before VS 2022 17.5 (19.35) lack C11 <stdatomic.h>.
+				TARGET_COMPILE_DEFINITIONS (iris_quickjs_core PRIVATE __STDC_NO_ATOMICS__=1)
+			ENDIF ()
 			TARGET_COMPILE_OPTIONS (iris_quickjs_core PRIVATE
-				/experimental:c11atomics
 				/wd4018 /wd4061 /wd4098 /wd4100 /wd4146 /wd4200 /wd4242 /wd4244 /wd4245 /wd4267
 				/wd4334 /wd4388 /wd4389 /wd4456 /wd4457 /wd4710 /wd4711 /wd4820 /wd4996 /wd5045
 			)
