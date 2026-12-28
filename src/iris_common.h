@@ -3712,6 +3712,8 @@ namespace iris {
 
 #if IRIS_HAS_ENUM_REFLECTION
 	// Compile-time enum reflection (C++17+, header-only, zero external dependencies).
+	// Note: prefer scoped enums (`enum class`) or unscoped enums with a fixed underlying type
+	// (`enum E : int`) for portability on Clang 20+ (-Wenum-constexpr-conversion).
 	// Specialize iris_enum_traits_t<MyEnum> to customize:
 	//   - static constexpr bool is_flags = true;     // force bitmask mode (auto-detected if E|E -> E)
 	//   - static constexpr auto min = ...;           // custom linear scan lower bound

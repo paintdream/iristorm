@@ -2219,6 +2219,7 @@ namespace iris {
 		struct pending_promise_t {
 			JSValue resolve = JS_UNDEFINED;
 			JSValue reject = JS_UNDEFINED;
+			JSValue self_obj = JS_UNDEFINED;
 			void* self = nullptr;
 			void (*method_end)(JSContext*, void*) noexcept = nullptr;
 
@@ -2364,6 +2365,7 @@ namespace iris {
 			for (auto& kv : reg->pending_promises) {
 				JS_FreeValueRT(rt, kv.second.resolve);
 				JS_FreeValueRT(rt, kv.second.reject);
+				JS_FreeValueRT(rt, kv.second.self_obj);
 			}
 			reg->pending_promises.clear();
 
@@ -2387,6 +2389,7 @@ namespace iris {
 			for (auto& kv : reg->pending_promises) {
 				JS_MarkValue(rt, kv.second.resolve, mark_func);
 				JS_MarkValue(rt, kv.second.reject, mark_func);
+				JS_MarkValue(rt, kv.second.self_obj, mark_func);
 			}
 			JS_MarkValue(rt, reg->user_registry, mark_func);
 			JS_MarkValue(rt, reg->systrap, mark_func);
@@ -2761,6 +2764,18 @@ namespace iris {
 			if (src == nullptr) {
 				return JS_NULL;
 			}
+			if constexpr (std::is_base_of_v<shared_local_object_t<type_t>, type_t>) {
+				registry_t* reg = find_registry(dst_ctx);
+				if (reg != nullptr && reg->local_cache && reg->local_cache->alive) {
+					auto it = reg->local_cache->views.find(static_cast<void*>(src));
+					if (it != reg->local_cache->views.end() && it->second != nullptr) {
+						JSValue cached = JS_MKPTR(JS_TAG_OBJECT, it->second);
+						if (JS_IsLiveObject(JS_GetRuntime(dst_ctx), cached)) {
+							return JS_DupValue(dst_ctx, cached);
+						}
+					}
+				}
+			}
 			return native_make_object_view_with_ctor<type_t>(dst_ctx, dst_ctor, src);
 		}
 
@@ -2794,14 +2809,38 @@ namespace iris {
 		}
 
 		// --- Object allocation helpers (single js_malloc for header + aligned payload) ---
+		struct js_malloc_guard_t {
+			JSContext* ctx;
+			void* raw;
+			~js_malloc_guard_t() noexcept {
+				if (raw != nullptr) {
+					js_free(ctx, raw);
+				}
+			}
+			void release() noexcept { raw = nullptr; }
+		};
+
+		struct js_value_guard_t {
+			JSContext* ctx;
+			JSValue val;
+			~js_value_guard_t() noexcept {
+				if (!JS_IsUninitialized(val)) {
+					JS_FreeValue(ctx, val);
+				}
+			}
+			void release() noexcept { val = JS_UNINITIALIZED; }
+		};
+
 		template <typename type_t, typename... args_t>
 		static JSValue native_make_object_with_ctor(JSContext* ctx, JSValueConst ctor, type_t** out_ptr, args_t&&... args) {
+			static_assert(alignof(type_t) <= alignof(std::max_align_t), "Over-aligned types are not supported by js_malloc placement allocation.");
 			registry_t* reg = get_registry(ctx);
 			JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
 			if (!JS_IsObject(proto)) {
 				JS_FreeValue(ctx, proto);
 				return throw_type_error(ctx, "error.new", "Invalid constructor for type %s.\n", get_js_name<type_t>());
 			}
+			js_value_guard_t proto_guard{ ctx, proto };
 
 			size_t obj_size = get_js_sizeof<type_t>(args...);
 			IRIS_ASSERT(obj_size >= sizeof(type_t));
@@ -2809,9 +2848,9 @@ namespace iris {
 			size_t header_offset = iris_to_alignment(sizeof(object_header_t), alignment);
 			void* raw = js_malloc(ctx, header_offset + obj_size);
 			if (raw == nullptr) {
-				JS_FreeValue(ctx, proto);
 				return JS_ThrowOutOfMemory(ctx);
 			}
+			js_malloc_guard_t raw_guard{ ctx, raw };
 
 			object_header_t* hdr = new (raw) object_header_t();
 			type_t* p = reinterpret_cast<type_t*>(static_cast<uint8_t*>(raw) + header_offset);
@@ -2829,12 +2868,11 @@ namespace iris {
 			}
 
 			JSValue obj = JS_NewObjectProtoClass(ctx, proto, reg->object_class_id);
-			JS_FreeValue(ctx, proto);
 			if (JS_IsException(obj)) {
 				p->~type_t();
-				js_free(ctx, raw);
 				return obj;
 			}
+			raw_guard.release();
 
 			JS_SetOpaque(obj, hdr);
 			if constexpr (has_js_initialize<type_t>::value) {
@@ -2992,14 +3030,26 @@ namespace iris {
 			} else if constexpr (std::is_enum_v<val_t>) {
 				using underlying_t = std::underlying_type_t<val_t>;
 				underlying_t raw = static_cast<underlying_t>(key);
-				if (raw >= 0 && static_cast<uint64_t>(raw) <= UINT32_MAX) {
-					return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(raw));
+				if constexpr (std::is_signed_v<underlying_t>) {
+					if (raw >= 0 && static_cast<uint64_t>(raw) <= UINT32_MAX) {
+						return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(raw));
+					}
+				} else {
+					if (static_cast<uint64_t>(raw) <= UINT32_MAX) {
+						return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(raw));
+					}
 				}
 				std::string s = std::to_string(raw);
 				return JS_NewAtomLen(ctx, s.data(), s.size());
 			} else if constexpr (std::is_integral_v<val_t> && !std::is_same_v<val_t, bool>) {
-				if (key >= 0 && static_cast<uint64_t>(key) <= UINT32_MAX) {
-					return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(key));
+				if constexpr (std::is_signed_v<val_t>) {
+					if (key >= 0 && static_cast<uint64_t>(key) <= UINT32_MAX) {
+						return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(key));
+					}
+				} else {
+					if (static_cast<uint64_t>(key) <= UINT32_MAX) {
+						return JS_NewAtomUInt32(ctx, static_cast<uint32_t>(key));
+					}
 				}
 				std::string s = std::to_string(key);
 				return JS_NewAtomLen(ctx, s.data(), s.size());
@@ -3237,7 +3287,7 @@ namespace iris {
 				}
 				return b != 0;
 			} else if constexpr (std::is_integral_v<value_t> || std::is_enum_v<value_t>) {
-				if constexpr (std::is_same_v<value_t, uint64_t>) {
+				auto to_uint64 = [&]() -> uint64_t {
 					if (JS_IsBigInt(val)) {
 						uint64_t r = 0;
 						if (JS_ToBigUint64(ctx, &r, val) < 0) {
@@ -3246,13 +3296,38 @@ namespace iris {
 						}
 						return r;
 					}
+					double d = 0.0;
+					if (JS_ToFloat64(ctx, &d, val) < 0) {
+						extract_exception(ctx);
+						return 0;
+					}
+					if (d >= 0.0 && d < 18446744073709551616.0) {
+						return static_cast<uint64_t>(d);
+					}
+					return 0;
+				};
+				if constexpr (std::is_enum_v<value_t>) {
+					using underlying_t = std::underlying_type_t<value_t>;
+					if constexpr (!std::is_signed_v<underlying_t> && sizeof(underlying_t) >= 8) {
+						return static_cast<value_t>(to_uint64());
+					} else {
+						int64_t r = 0;
+						if (JS_ToInt64Ext(ctx, &r, val) < 0) {
+							extract_exception(ctx);
+							return static_cast<value_t>(0);
+						}
+						return static_cast<value_t>(r);
+					}
+				} else if constexpr (!std::is_signed_v<value_t> && sizeof(value_t) >= 8) {
+					return static_cast<value_t>(to_uint64());
+				} else {
+					int64_t r = 0;
+					if (JS_ToInt64Ext(ctx, &r, val) < 0) {
+						extract_exception(ctx);
+						return static_cast<value_t>(0);
+					}
+					return static_cast<value_t>(r);
 				}
-				int64_t r = 0;
-				if (JS_ToInt64Ext(ctx, &r, val) < 0) {
-					extract_exception(ctx);
-					return static_cast<value_t>(0);
-				}
-				return static_cast<value_t>(r);
 			} else if constexpr (std::is_floating_point_v<value_t>) {
 				double d = 0.0;
 				if (JS_ToFloat64(ctx, &d, val) < 0) {
@@ -3593,7 +3668,14 @@ namespace iris {
 				if (hdr == nullptr || hdr->is_view || !check_object_header_type<value_t>(ctx, val, hdr)) {
 					return false;
 				}
-				return extract_object_ptr_from_header<value_t>(ctx, val, hdr) != nullptr;
+				value_t* ptr = extract_object_ptr_from_header<value_t>(ctx, val, hdr);
+				if (ptr == nullptr) {
+					return false;
+				}
+				if constexpr (has_js_check<value_t>::value) {
+					return iris_quickjs_traits_t<value_t>::type::js_check(iris_quickjs_t(ctx), val, ptr);
+				}
+				return true;
 			} else {
 				if constexpr (has_js_check<value_t>::value) {
 					return iris_quickjs_traits_t<value_t>::type::js_check(iris_quickjs_t(ctx), val, nullptr);
@@ -3755,6 +3837,7 @@ namespace iris {
 			JS_FreeValue(ctx, arg);
 			JS_FreeValue(ctx, pp.resolve);
 			JS_FreeValue(ctx, pp.reject);
+			JS_FreeValue(ctx, pp.self_obj);
 			if (JS_IsException(call_ret)) {
 				std::string err = extract_exception(ctx);
 				systrap(ctx, "error.promise", "iris_quickjs_t::settle_pending_promise() -> %s\n", err.c_str());
@@ -3791,6 +3874,12 @@ namespace iris {
 				JSValue resolving[2] = { JS_UNDEFINED, JS_UNDEFINED };
 				JSValue promise = JS_NewPromiseCapability(ctx, resolving);
 				if (JS_IsException(promise)) {
+					if constexpr (use_this) {
+						using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<params_t...>>>::required_type_t>;
+						if constexpr (has_js_method_end<this_type>::value) {
+							this_type::js_method_end(iris_quickjs_t(ctx), get_variable<this_type*, true>(ctx, this_val), true);
+						}
+					}
 					return promise;
 				}
 
@@ -3803,6 +3892,7 @@ namespace iris {
 				entry.reject = resolving[1];
 
 				if constexpr (use_this) {
+					entry.self_obj = JS_DupValue(ctx, this_val);
 					using this_type = std::remove_pointer_t<typename std::remove_reference_t<std::tuple_element_t<0, std::tuple<params_t...>>>::required_type_t>;
 					if constexpr (has_js_method_end<this_type>::value) {
 						entry.self = get_variable<this_type*, true>(ctx, this_val);
@@ -4011,6 +4101,7 @@ namespace iris {
 		template <typename functor_t>
 		static JSValue make_functor_box(JSContext* ctx, functor_t&& functor) {
 			using val_t = remove_cvref_t<functor_t>;
+			static_assert(alignof(val_t) <= alignof(std::max_align_t), "Over-aligned functors are not supported by js_malloc placement allocation.");
 			registry_t* reg = get_registry(ctx);
 			constexpr size_t alignment = alignof(val_t) > alignof(object_header_t) ? alignof(val_t) : alignof(object_header_t);
 			size_t header_offset = iris_to_alignment(sizeof(object_header_t), alignment);
@@ -4018,6 +4109,7 @@ namespace iris {
 			if (raw == nullptr) {
 				return JS_ThrowOutOfMemory(ctx);
 			}
+			js_malloc_guard_t raw_guard{ ctx, raw };
 			object_header_t* hdr = new (raw) object_header_t();
 			val_t* p = reinterpret_cast<val_t*>(static_cast<uint8_t*>(raw) + header_offset);
 			new (p) val_t(std::forward<functor_t>(functor));
@@ -4029,9 +4121,9 @@ namespace iris {
 			JSValue box = JS_NewObjectProtoClass(ctx, JS_NULL, reg->object_class_id);
 			if (JS_IsException(box)) {
 				p->~val_t();
-				js_free(ctx, raw);
 				return box;
 			}
+			raw_guard.release();
 			JS_SetOpaque(box, hdr);
 			return box;
 		}
@@ -4198,6 +4290,7 @@ namespace iris {
 			JSValueConst ctor = func_data[0];
 			JSValueConst proto = func_data[1];
 			if constexpr (!is_shared_ref_t<return_t>::value) {
+				static_assert(alignof(type_t) <= alignof(std::max_align_t), "Over-aligned types are not supported by js_malloc placement allocation.");
 				size_t obj_size = sizeof(type_t);
 				if constexpr (has_js_sizeof<type_t>::value) {
 					obj_size = invoke_sizeof_impl<type_t, std::tuple<cast_arg_type_t<args_t>...>, 0>(ctx, argc, argv, env_base, env_count);
@@ -5515,11 +5608,13 @@ namespace iris {
 		static JSValue make_proxy_owned_object(JSContext* ctx, const typename proxy_t::container_t& source) {
 			using container_t = typename proxy_t::container_t;
 			static_assert(!std::is_const_v<container_t>, "Owned proxy requires a mutable container.");
+			static_assert(alignof(container_t) <= alignof(std::max_align_t), "Over-aligned containers are not supported by js_malloc placement allocation.");
 
 			iris_quickjs_t js(ctx);
 			auto type = js.make_registry_type<proxy_t>();
 			JSValue proto = JS_GetPropertyStr(ctx, type.get_value(), "prototype");
 			js.deref(std::move(type));
+			js_value_guard_t proto_guard{ ctx, proto };
 
 			registry_t* reg = get_registry(ctx);
 			constexpr size_t proxy_align = alignof(proxy_t) > alignof(object_header_t) ? alignof(proxy_t) : alignof(object_header_t);
@@ -5527,9 +5622,9 @@ namespace iris {
 			size_t container_offset = iris_to_alignment(proxy_offset + sizeof(proxy_t), alignof(container_t));
 			void* raw = js_malloc(ctx, container_offset + sizeof(container_t));
 			if (raw == nullptr) {
-				JS_FreeValue(ctx, proto);
 				return JS_ThrowOutOfMemory(ctx);
 			}
+			js_malloc_guard_t raw_guard{ ctx, raw };
 
 			object_header_t* hdr = new (raw) object_header_t();
 			proxy_t* proxy = new (static_cast<uint8_t*>(raw) + proxy_offset) proxy_t();
@@ -5543,13 +5638,12 @@ namespace iris {
 			hdr->is_view = false;
 
 			JSValue obj = JS_NewObjectProtoClass(ctx, proto, reg->exotic_class_id);
-			JS_FreeValue(ctx, proto);
 			if (JS_IsException(obj)) {
 				proxy->ptr->~container_t();
 				proxy->~proxy_t();
-				js_free(ctx, raw);
 				return obj;
 			}
+			raw_guard.release();
 			JS_SetOpaque(obj, hdr);
 			return obj;
 		}
@@ -5709,15 +5803,27 @@ namespace iris {
 					if (JS_IsArrayBuffer(src_val)) {
 						size_t len = 0;
 						uint8_t* data = JS_GetArrayBuffer(src_ctx, &len, src_val);
+						if (data == nullptr && JS_HasException(src_ctx)) {
+							extract_exception(src_ctx);
+							return JS_UNDEFINED;
+						}
 						JSValue dst = JS_NewArrayBufferCopy(dst_ctx, data, len);
-						seen.emplace(key_ptr, JS_DupValue(dst_ctx, dst));
+						if (!JS_IsException(dst)) {
+							seen.emplace(key_ptr, JS_DupValue(dst_ctx, dst));
+						}
 						return dst;
 					}
 					if (JS_GetTypedArrayType(src_val) == JS_TYPED_ARRAY_UINT8) {
 						size_t len = 0;
 						uint8_t* data = JS_GetUint8Array(src_ctx, &len, src_val);
+						if (data == nullptr && JS_HasException(src_ctx)) {
+							extract_exception(src_ctx);
+							return JS_UNDEFINED;
+						}
 						JSValue dst = JS_NewUint8ArrayCopy(dst_ctx, data, len);
-						seen.emplace(key_ptr, JS_DupValue(dst_ctx, dst));
+						if (!JS_IsException(dst)) {
+							seen.emplace(key_ptr, JS_DupValue(dst_ctx, dst));
+						}
 						return dst;
 					}
 

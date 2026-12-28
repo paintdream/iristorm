@@ -1423,7 +1423,7 @@ Unlike Lua's stackful coroutines (which suspend the Lua call stack directly via 
 
 - When the C++ coroutine finishes on its original warp, the `Promise` is resolved (or rejected on `result_error_t`) and `execute_pending_jobs()` drains microtasks.
 - Because it returns a `Promise` instead of yielding the C stack, JS scripts can compose concurrent C++ coroutines naturally with `Promise.all([...])` and even kick off async operations from synchronous callbacks.
-- If the `JSContext` / `JSRuntime` is torn down while a C++ coroutine is still switching on another warp, an internal `vm_token_t` detects shutdown and safely discards the result without UAF or leaking `JSValue`s (verified by `verify/tla/iris_quickjs_coro.tla` and `verify/genmc/test_quickjs_promise.cpp`).
+- If the `JSContext` / `JSRuntime` is torn down while a C++ coroutine is still switching on another warp, an internal `vm_alive` flag detects shutdown and safely discards the result without UAF or leaking `JSValue`s (verified by `verify/tla/iris_quickjs_coro.tla` and `verify/genmc/test_quickjs_promise.cpp`).
 
 ```javascript
 (async () => {

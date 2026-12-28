@@ -687,13 +687,17 @@ static void test_encode_decode_and_cross_vm(js_t js) {
 			IRIS_ASSERT(dst_box.as<transfer_box_t*>(js2)->label == "moved_str");
 			js2.deref(std::move(dst_box));
 
-			// Cross-VM shared_object_t view (same underlying C++ object, refcount shared across runtimes!)
+			// Cross-VM shared_local_object_t view (same underlying C++ object, refcount shared across runtimes,
+			// and repeated transfers into the same target VM preserve === identity via local_cache!)
 			auto shared = js_t::make_shared<shared_item_t>(321);
 			auto src_shared = js.make_registry_object_view(shared.get());
 			auto guard3 = js.ref_guard(src_shared);
 			auto dst_shared = js.cross_transfer_variable<false>(js2, src_shared);
+			auto dst_shared2 = js.cross_transfer_variable<false>(js2, src_shared);
 			IRIS_ASSERT(dst_shared.as<shared_item_t*>(js2) == shared.get());
 			IRIS_ASSERT(dst_shared.as<shared_item_t*>(js2)->id == 321);
+			IRIS_ASSERT(js2.equal(dst_shared, dst_shared2));
+			js2.deref(std::move(dst_shared2));
 			js2.deref(std::move(dst_shared));
 		}
 		JS_FreeContext(ctx2);
@@ -742,6 +746,9 @@ static void test_coroutines_and_early_vm_shutdown() {
 				(async () => {
 					const ex = new QjsExample(8); // value = 10
 					const [r1, r2] = await Promise.all([ex.coro_add(1, 2), ex.coro_add(3, 4)]);
+					// Temporary receiver must stay pinned until the C++ coroutine settles (no UAF on deterministic RC!)
+					const r_temp = await (new QjsExample(8)).coro_add(5, 6);
+					if (r_temp !== 21) throw new Error("temp coro_add mismatch: " + r_temp);
 					let caught = false;
 					try {
 						await ex.coro_fail("boom");
@@ -1317,6 +1324,8 @@ static void test_enum_binding(js_t js) {
 		assertEq(BigFlags.Low, 1);
 		assertEq(BigFlags.Top63, 9223372036854775808);
 		assertEq(echo_big64(BigFlags.Low), 1);
+		assertEq(echo_big64(BigFlags.Top63), BigFlags.Top63);
+		assertEq(echo_big64(1n << 63n), BigFlags.Top63);
 		assertEq(RawFlags.RawA, 1);
 		assertEq(RawFlags.RawB, 8);
 		assertEq(echo_raw_flags(RawFlags.RawA | RawFlags.RawB), 9);

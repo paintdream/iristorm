@@ -2695,8 +2695,10 @@ namespace iris {
 			}
 
 			if constexpr (std::is_final_v<remove_cvref_t<type_t>>) {
-				lua_pop(L, 2);
-				return false;
+				if (object_hash != nullptr) {
+					lua_pop(L, 2);
+					return false;
+				}
 			}
 
 			lua_pop(L, 1);
@@ -3296,7 +3298,7 @@ namespace iris {
 
 		static int enum_readonly_next(lua_State* L) {
 			lua_settop(L, 2);
-			if (lua_next(L, 1)) {
+			if (lua_next(L, lua_upvalueindex(1))) {
 				return 2;
 			} else {
 				lua_pushnil(L);
@@ -3305,22 +3307,18 @@ namespace iris {
 		}
 
 		static int enum_readonly_pairs(lua_State* L) {
-			lua_pushcfunction(L, &iris_lua_t::enum_readonly_next);
 			lua_pushvalue(L, lua_upvalueindex(1));
+			lua_pushcclosure(L, &iris_lua_t::enum_readonly_next, 1);
+			lua_pushvalue(L, 1);
 			lua_pushnil(L);
 			return 3;
-		}
-
-		static int enum_readonly_len(lua_State* L) {
-			lua_pushinteger(L, static_cast<lua_Integer>(lua_rawlen(L, lua_upvalueindex(1))));
-			return 1;
 		}
 
 		// Wrap the backing table on top of the stack in a read-only proxy table
 		static void wrap_readonly_enum_table(lua_State* L) {
 #if LUA_VERSION_NUM >= 502
 			lua_newtable(L);
-			lua_createtable(L, 0, 5);
+			lua_createtable(L, 0, 4);
 
 			lua_pushvalue(L, -3);
 			lua_setfield(L, -2, "__index");
@@ -3331,10 +3329,6 @@ namespace iris {
 			lua_pushvalue(L, -3);
 			lua_pushcclosure(L, &iris_lua_t::enum_readonly_pairs, 1);
 			lua_setfield(L, -2, "__pairs");
-
-			lua_pushvalue(L, -3);
-			lua_pushcclosure(L, &iris_lua_t::enum_readonly_len, 1);
-			lua_setfield(L, -2, "__len");
 
 			lua_pushboolean(L, 0);
 			lua_setfield(L, -2, "__metatable");

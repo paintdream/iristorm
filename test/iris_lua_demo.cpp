@@ -2765,6 +2765,8 @@ static void test_enum_binding(lua_t lua) {
 		assert(count == 3 and seen.Red == 0 and seen.Green == 1 and seen.Blue == 2)
 		assert(not pcall(function() Color.Red = 99 end))
 		assert(not pcall(function() Color.Yellow = 3 end))
+		local _, pairs_state = pairs(Color)
+		assert(not pcall(function() pairs_state.Red = 99 end))
 		assert(Color.Red == 0 and Color.Yellow == nil)
 
 		-- 2. Unscoped enums (negative and non-fixed)

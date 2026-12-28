@@ -1,11 +1,15 @@
 // GenMC weak-memory verification (RC11 / ARMv8) for iris_quickjs_t's
 // pending_promises + vm_alive handshake (src/iris_quickjs.h):
+//   - Precondition in iris_quickjs.h: JS_FreeContext() and coroutine completion
+//     callbacks MUST be serialized on the VM's warp (AGENTS.md Rule 5); vm_alive
+//     provides the acquire/release visibility fence when a coroutine finishes
+//     after an early VM teardown on that warp.
 //   - Models:
-//     Case A (early VM close vs async C++ coroutine completion):
-//       Thread 1 (VM warp): runs registry_finalizer (vm_alive.store(false, release),
-//         frees pending {resolve, reject} handles).
-//       Thread 2 (C++ coroutine completion): loads vm_alive(acquire); if false,
-//         exits without touching ctx or handles; if true on serialized warp, settles.
+//     Case A (vm_alive visibility + single-free protocol):
+//       Thread 1 (VM warp): registry_finalizer stores vm_alive=false (release)
+//         and releases pending {resolve, reject, self_obj} handles.
+//       Thread 2 (C++ coroutine completion): loads vm_alive (acquire); if false,
+//         exits without touching ctx or handles; otherwise settles exactly once.
 //     Case B (serialized warp settlement ordering: write value -> switch warp ->
 //       check vm_alive -> claim promise slot -> method_end + resolve/reject).
 //   Verifies:
